@@ -53,6 +53,9 @@ public class BleSerialClient {
     private static final UUID NUS_TX_UUID = UUID.fromString("6e400005-b5a3-f393-e0a9-e50e24dcca9e");
     private static final UUID LEGACY_SERVICE_UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb");
     private static final UUID LEGACY_CHAR_UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
+    private static final UUID AMBIENT_SERVICE_UUID = UUID.fromString("885caa10-1230-4ef2-960f-c9ae53dc0001");
+    private static final UUID AMBIENT_WRITE_UUID = UUID.fromString("885caa10-1230-4ef2-960f-c9ae53dc0002");
+    private static final UUID TFL_OTA_SERVICE_UUID = UUID.fromString("6e4f0001-7a2b-4c3d-9e8f-1a2b3c4d5e6f");
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private final Context context;
@@ -255,7 +258,21 @@ public class BleSerialClient {
                 }
             }
 
-            // 2) 旧款 FFE0/FFE1 串口
+            // 2) 实体氛围灯固件（885CAA10，仅写无通知，用于 10/13 字节 HEX 帧调试）
+            if (writeChar == null) {
+                BluetoothGattService amb = g.getService(AMBIENT_SERVICE_UUID);
+                if (amb != null) {
+                    BluetoothGattCharacteristic ch = amb.getCharacteristic(AMBIENT_WRITE_UUID);
+                    if (ch == null) ch = findWritable(amb);
+                    if (ch != null) {
+                        writeChar = ch;
+                        txChar = null;
+                        charType = "氛围灯 885CAA10（仅发送）";
+                    }
+                }
+            }
+
+            // 3) 旧款 FFE0/FFE1 串口
             if (writeChar == null) {
                 BluetoothGattService legacy = g.getService(LEGACY_SERVICE_UUID);
                 if (legacy != null) {
@@ -269,9 +286,10 @@ public class BleSerialClient {
                 }
             }
 
-            // 3) 通用 BLE 串口模块：自动选择可写/可通知特征
+            // 4) 通用 BLE 串口模块：自动选择可写/可通知特征（跳过专用 OTA 服务）
             if (writeChar == null) {
                 for (BluetoothGattService svc : g.getServices()) {
+                    if (TFL_OTA_SERVICE_UUID.equals(svc.getUuid())) continue;
                     if (writeChar == null) writeChar = findWritable(svc);
                     if (txChar == null) txChar = findNotifiable(svc);
                     if (writeChar != null && txChar != null) break;
@@ -405,14 +423,27 @@ public class BleSerialClient {
     }
 
     public void sendText(String text) {
+        if (text == null || text.isEmpty()) return;
+        String shown = text.replace("\r", "\\r").replace("\n", "\\n");
+        sendBytes(text.getBytes(StandardCharsets.UTF_8), "TX → " + shown);
+    }
+
+    /**
+     * 发送原始字节，用于红绿灯/氛围灯二进制帧。
+     * logLine 为 null 时不写 TX 日志（供定时重发使用，避免刷屏）。
+     */
+    public void sendBytes(byte[] payload, String logLine) {
         final BluetoothGatt g = gatt;
         final BluetoothGattCharacteristic ch = writeChar;
         if (!ready || g == null || ch == null) {
-            mainHandler.post(() -> listener.onState("串口未连接或未就绪，无法发送"));
+            if (logLine != null) {
+                mainHandler.post(() -> listener.onState("串口未连接或未就绪，无法发送"));
+            }
             return;
         }
-        if (text == null || text.isEmpty()) return;
-        final byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        if (payload == null || payload.length == 0) return;
+        final byte[] data = Arrays.copyOf(payload, payload.length);
+        final String shown = logLine;
         new Thread(() -> {
             try {
                 int chunk = Math.max(20, Math.min(244, negotiatedMtu - 3));
@@ -423,10 +454,10 @@ public class BleSerialClient {
                     writeChunk(g, ch, pkt);
                     off += len;
                 }
-                mainHandler.post(() -> listener.onLog("TX → " + text.replace("\r", "\\r").replace("\n", "\\n")));
+                if (shown != null) mainHandler.post(() -> listener.onLog(shown));
             } catch (Exception e) {
                 final String err = e.getMessage() != null ? e.getMessage() : "写入失败";
-                mainHandler.post(() -> listener.onLog("发送失败：" + err));
+                if (shown != null) mainHandler.post(() -> listener.onLog("发送失败：" + err));
             }
         }, "ble-serial-tx").start();
     }

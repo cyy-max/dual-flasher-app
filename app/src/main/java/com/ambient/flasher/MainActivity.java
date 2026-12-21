@@ -11,6 +11,8 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -30,8 +32,12 @@ import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+
+import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     private static final int REQ_BLE = 100;
@@ -41,6 +47,10 @@ public class MainActivity extends Activity {
     private static final int COL_GREEN = Color.rgb(0, 155, 95);
     private static final int COL_GRAY = Color.rgb(90, 104, 118);
     private static final int COL_DARK = Color.rgb(20, 32, 44);
+    private static final int SER_MODE_GENERAL = 0;
+    private static final int SER_MODE_TFL = 1;
+    private static final int SER_MODE_AMBIENT = 2;
+    private static final long SER_REPEAT_MS = 1500L;
 
     private TextView tvFile;
     private Button btnPickFile;
@@ -84,6 +94,16 @@ public class MainActivity extends Activity {
     private TextView tvSerStatus;
     private EditText etSerSend;
     private CheckBox cbSerNewline;
+    private CheckBox cbSerRepeat;
+    private Spinner spSerMode;
+    private TextView tvSerModeTip;
+    private LinearLayout llTflPresets;
+    private LinearLayout llAmbientPresets;
+    private final List<Button> serPresetButtons = new ArrayList<>();
+    private int serMode = SER_MODE_GENERAL;
+    private byte[] lastSerialFrame = null;
+    private Handler repeatHandler;
+    private Runnable repeatTask;
     private Button btnSerSend;
     private Button btnSerClear;
     private TextView tvSerLog;
@@ -105,6 +125,16 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        repeatHandler = new Handler(Looper.getMainLooper());
+        repeatTask = new Runnable() {
+            @Override public void run() {
+                if (serReady && serMode != SER_MODE_GENERAL && lastSerialFrame != null
+                        && cbSerRepeat != null && cbSerRepeat.isChecked()) {
+                    serialClient.sendBytes(lastSerialFrame, null);
+                    repeatHandler.postDelayed(this, SER_REPEAT_MS);
+                }
+            }
+        };
         buildUi();
         usbFlasher = new UsbEspFlasher(this);
         bleClient = new BleOtaClient(this, bleListener);
@@ -309,7 +339,7 @@ public class MainActivity extends Activity {
         // 蓝牙串口调试面板
         panelSerial = makeCard();
         TextView serInfo = new TextView(this);
-        serInfo.setText("蓝牙串口调试说明：\n• 支持 NUS 串口服务（6E400001…，写 6E400002 / 通知 6E400005 或 6E400003）\n• 兼容 FFE0/FFE1 串口，并自动识别其它带可写+通知特征的 BLE 串口模块\n• 以 UTF-8 文本收发，接收内容实时显示在下方");
+        serInfo.setText("蓝牙串口调试说明：\n• 红绿灯模式：NUS 写特征 6E400002 发送 tfl JSON，支持快捷指令与定时重发（固件 2 秒无帧会无信号）\n• 氛围灯模式：885CAA10 写特征 0002 发送 10/13 字节 HEX 帧（首字节 A2），支持预设帧与定时重发（固件 2.5 秒无帧转待机）\n• 通用模式：UTF-8 文本收发，兼容 FFE0/FFE1 等 BLE 串口模块；本 App 仅发送，接收区显示设备通知");
         serInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         serInfo.setTextColor(COL_GRAY);
         serInfo.setLineSpacing(dp(2), 1f);
@@ -346,6 +376,62 @@ public class MainActivity extends Activity {
         tvSerStatus.setPadding(dp(4), dp(8), dp(4), dp(6));
         panelSerial.addView(tvSerStatus);
 
+        // 调试模式选择
+        TextView tvSerModeLabel = new TextView(this);
+        tvSerModeLabel.setText("调试模式");
+        tvSerModeLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tvSerModeLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        tvSerModeLabel.setTextColor(COL_DARK);
+        tvSerModeLabel.setPadding(dp(2), dp(4), dp(2), dp(2));
+        panelSerial.addView(tvSerModeLabel);
+
+        spSerMode = new Spinner(this);
+        spSerMode.setBackgroundColor(Color.WHITE);
+        ArrayAdapter<String> modeAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,
+                new String[]{"通用串口（UTF-8 文本）", "红绿灯 TflLamp（JSON 调试）", "氛围灯 885CAA10（HEX 帧调试）"});
+        modeAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spSerMode.setAdapter(modeAdapter);
+        panelSerial.addView(spSerMode, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
+
+        tvSerModeTip = new TextView(this);
+        tvSerModeTip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvSerModeTip.setTextColor(COL_GRAY);
+        tvSerModeTip.setLineSpacing(dp(2), 1f);
+        tvSerModeTip.setPadding(dp(2), dp(4), dp(2), dp(4));
+        panelSerial.addView(tvSerModeTip);
+
+        // 红绿灯快捷 JSON 按钮
+        llTflPresets = new LinearLayout(this);
+        llTflPresets.setOrientation(LinearLayout.VERTICAL);
+        addPresetRow(llTflPresets,
+                makePresetButton("左转绿 12s", v -> applySerialPreset("{\"t\":\"tfl\",\"ls\":2,\"lsec\":12,\"ss\":0,\"ssec\":0,\"dist\":86}", false)),
+                makePresetButton("直行绿 9s", v -> applySerialPreset("{\"t\":\"tfl\",\"ls\":0,\"lsec\":0,\"ss\":2,\"ssec\":9,\"dist\":86}", false)));
+        addPresetRow(llTflPresets,
+                makePresetButton("左转+直行绿", v -> applySerialPreset("{\"t\":\"tfl\",\"ls\":2,\"lsec\":12,\"ss\":2,\"ssec\":9,\"dist\":86}", false)),
+                makePresetButton("双红灯", v -> applySerialPreset("{\"t\":\"tfl\",\"ls\":1,\"lsec\":9,\"ss\":1,\"ssec\":9,\"dist\":86}", false)));
+        addPresetRow(llTflPresets,
+                makePresetButton("黄灯闪烁", v -> applySerialPreset("{\"t\":\"tfl\",\"ls\":4,\"lsec\":3,\"ss\":4,\"ssec\":3,\"dist\":86}", false)),
+                makePresetButton("返回红绿灯界面", v -> applySerialPreset("{\"mode\":1}", false)));
+        panelSerial.addView(llTflPresets);
+
+        // 氛围灯快捷 HEX 帧按钮
+        llAmbientPresets = new LinearLayout(this);
+        llAmbientPresets.setOrientation(LinearLayout.VERTICAL);
+        addPresetRow(llAmbientPresets,
+                makePresetButton("常亮·青蓝", v -> applySerialPreset("A2 00 00 00 00 00 00 00 00 00 3C 00 88", true)),
+                makePresetButton("彩虹波浪", v -> applySerialPreset("A2 00 00 00 00 00 00 00 00 00 46 02 00", true)));
+        addPresetRow(llAmbientPresets,
+                makePresetButton("左转向", v -> applySerialPreset("A2 02 01 00 00 00 00 00 00 00 4B 00 88", true)),
+                makePresetButton("右转向", v -> applySerialPreset("A2 02 02 00 00 00 00 00 00 00 4B 00 88", true)));
+        addPresetRow(llAmbientPresets,
+                makePresetButton("双闪", v -> applySerialPreset("A2 01 00 00 00 00 00 00 00 00 50 00 00", true)),
+                makePresetButton("刹车", v -> applySerialPreset("A2 10 00 00 00 00 50 00 00 00 55 00 00", true)));
+        addPresetRow(llAmbientPresets,
+                makePresetButton("音乐律动", v -> applySerialPreset("A2 40 00 00 00 00 00 46 00 00 50 00 88", true)),
+                makePresetButton("低亮青蓝", v -> applySerialPreset("A2 00 00 00 00 00 00 00 00 00 14 00 88", true)));
+        panelSerial.addView(llAmbientPresets);
+
         LinearLayout sendRow = new LinearLayout(this);
         sendRow.setOrientation(LinearLayout.HORIZONTAL);
         sendRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -374,6 +460,35 @@ public class MainActivity extends Activity {
         cbSerNewline.setPadding(dp(2), dp(2), dp(2), dp(2));
         panelSerial.addView(cbSerNewline);
 
+        cbSerRepeat = new CheckBox(this);
+        cbSerRepeat.setText("定时重发当前帧（约1.5秒，防止固件超时）");
+        cbSerRepeat.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        cbSerRepeat.setTextColor(COL_DARK);
+        cbSerRepeat.setChecked(false);
+        cbSerRepeat.setPadding(dp(2), dp(2), dp(2), dp(2));
+        cbSerRepeat.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (isChecked) startSerialRepeatIfNeeded();
+            else stopSerialRepeat();
+        });
+        panelSerial.addView(cbSerRepeat);
+
+        spSerMode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (position == serMode) {
+                    applySerModeUi();
+                    return;
+                }
+                serMode = position;
+                stopSerialRepeat();
+                lastSerialFrame = null;
+                if (etSerSend != null) etSerSend.setText("");
+                if (cbSerRepeat != null) cbSerRepeat.setChecked(serMode != SER_MODE_GENERAL);
+                applySerModeUi();
+                if (tvSerLog != null && serMode != SER_MODE_GENERAL) appendLog(tvSerLog, "已切换调试模式：" + (serMode == SER_MODE_TFL ? "红绿灯 TflLamp" : "氛围灯 885CAA10"));
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+
         btnSerClear = makeFullButton("清空接收记录", Color.rgb(120, 132, 145));
         btnSerClear.setOnClickListener(v -> { if (tvSerLog != null) tvSerLog.setText(""); });
         panelSerial.addView(btnSerClear);
@@ -382,6 +497,7 @@ public class MainActivity extends Activity {
         panelSerial.addView(tvSerLog);
         root.addView(panelSerial);
 
+        applySerModeUi();
         setContentView(scroll);
         switchTab(0);
     }
@@ -463,6 +579,100 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    private Button makePresetButton(String text, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTextColor(COL_DARK);
+        b.setBackgroundColor(Color.rgb(231, 241, 250));
+        b.setPadding(dp(4), 0, dp(4), 0);
+        b.setOnClickListener(listener);
+        serPresetButtons.add(b);
+        return b;
+    }
+
+    private void addPresetRow(LinearLayout parent, Button left, Button right) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowLp.setMargins(0, dp(2), 0, dp(2));
+        row.setLayoutParams(rowLp);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        lp1.setMargins(0, 0, dp(3), 0);
+        row.addView(left, lp1);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        lp2.setMargins(dp(3), 0, 0, 0);
+        row.addView(right, lp2);
+        parent.addView(row);
+    }
+
+    private void applySerModeUi() {
+        if (llTflPresets != null) llTflPresets.setVisibility(serMode == SER_MODE_TFL ? View.VISIBLE : View.GONE);
+        if (llAmbientPresets != null) llAmbientPresets.setVisibility(serMode == SER_MODE_AMBIENT ? View.VISIBLE : View.GONE);
+        if (cbSerNewline != null) cbSerNewline.setVisibility(serMode == SER_MODE_GENERAL ? View.VISIBLE : View.GONE);
+        if (cbSerRepeat != null) cbSerRepeat.setVisibility(serMode == SER_MODE_GENERAL ? View.GONE : View.VISIBLE);
+        if (etSerSend != null) {
+            if (serMode == SER_MODE_TFL) etSerSend.setHint("输入 tfl JSON，例如 {\"t\":\"tfl\",...}");
+            else if (serMode == SER_MODE_AMBIENT) etSerSend.setHint("输入 HEX 帧，例如 A2 00 ...（10或13字节）");
+            else etSerSend.setHint("输入要发送的内容（UTF-8）");
+        }
+        if (tvSerModeTip != null) {
+            if (serMode == SER_MODE_TFL) {
+                tvSerModeTip.setText("红绿灯模式：写特征 6E400002 发送 JSON；勾选定时重发可保持显示（2 秒无帧会无信号）");
+            } else if (serMode == SER_MODE_AMBIENT) {
+                tvSerModeTip.setText("氛围灯模式：写特征 885CAA10-...-0002 发送 10/13 字节 HEX 帧，首字节 A2；勾选定时重发可保持效果（2.5 秒无帧转待机）");
+            } else {
+                tvSerModeTip.setText("通用模式：UTF-8 文本收发，自动识别 NUS / FFE0 / 通用可写通知特征");
+            }
+        }
+        updateButtons();
+    }
+
+    private void stopSerialRepeat() {
+        if (repeatHandler != null && repeatTask != null) repeatHandler.removeCallbacks(repeatTask);
+    }
+
+    private void startSerialRepeatIfNeeded() {
+        stopSerialRepeat();
+        if (repeatHandler == null || repeatTask == null) return;
+        if (serReady && serMode != SER_MODE_GENERAL && lastSerialFrame != null
+                && cbSerRepeat != null && cbSerRepeat.isChecked()) {
+            repeatHandler.postDelayed(repeatTask, SER_REPEAT_MS);
+        }
+    }
+
+    private byte[] parseHexBytes(String input) throws Exception {
+        String cleaned = input.trim()
+                .replace("0x", "").replace("0X", "")
+                .replaceAll("[\\s,;:_-]+", "");
+        if (cleaned.isEmpty()) throw new Exception("HEX 内容为空");
+        if ((cleaned.length() & 1) != 0) throw new Exception("HEX 字符数必须是偶数");
+        byte[] out = new byte[cleaned.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(cleaned.charAt(i * 2), 16);
+            int lo = Character.digit(cleaned.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) throw new Exception("包含非法 HEX 字符");
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    private String bytesToHex(byte[] data) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < data.length; i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(String.format(Locale.US, "%02X", data[i] & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    private void applySerialPreset(String payload, boolean hexMode) {
+        if (etSerSend != null) etSerSend.setText(payload);
+        sendSerialPayload(payload, hexMode, true);
+    }
+
     private void switchTab(boolean otg) {
         switchTab(otg ? 0 : 1);
     }
@@ -476,6 +686,8 @@ public class MainActivity extends Activity {
         btnTabOtg.setBackgroundColor(tab == 0 ? COL_BLUE : gray);
         btnTabBle.setBackgroundColor(tab == 1 ? COL_BLUE : gray);
         if (btnTabSerial != null) btnTabSerial.setBackgroundColor(tab == 2 ? COL_BLUE : gray);
+        if (tab == 2) startSerialRepeatIfNeeded();
+        else stopSerialRepeat();
     }
 
     private void pickFile() {
@@ -591,6 +803,8 @@ public class MainActivity extends Activity {
         if (btnSerScan != null) btnSerScan.setEnabled(!serScanning);
         if (btnSerConnect != null) btnSerConnect.setEnabled(!serScanning && !serDeviceAddresses.isEmpty());
         if (btnSerSend != null) btnSerSend.setEnabled(serReady);
+        for (Button b : serPresetButtons) if (b != null) b.setEnabled(serReady);
+        if (cbSerRepeat != null) cbSerRepeat.setEnabled(serReady && serMode != SER_MODE_GENERAL);
     }
 
     private void startOtgFlash() {
@@ -697,18 +911,69 @@ public class MainActivity extends Activity {
     }
 
     private void sendSerialText() {
+        String text = etSerSend.getText().toString();
+        sendSerialPayload(text, serMode == SER_MODE_AMBIENT, false);
+    }
+
+    private void sendSerialPayload(String raw, boolean hexMode, boolean fromPreset) {
         if (!serReady) {
             Toast.makeText(this, "串口未连接或未就绪", Toast.LENGTH_SHORT).show();
             return;
         }
-        String text = etSerSend.getText().toString();
+        String text = raw == null ? "" : raw.trim();
         if (text.isEmpty()) {
             Toast.makeText(this, "请输入要发送的内容", Toast.LENGTH_SHORT).show();
             return;
         }
+
+        if (hexMode && serMode == SER_MODE_AMBIENT) {
+            byte[] frame;
+            try {
+                frame = parseHexBytes(text);
+            } catch (Exception e) {
+                Toast.makeText(this, "HEX 格式错误：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (frame.length != 10 && frame.length != 13) {
+                Toast.makeText(this, "氛围灯帧必须是 10 或 13 字节，当前 " + frame.length + " 字节", Toast.LENGTH_LONG).show();
+                return;
+            }
+            if ((frame[0] & 0xFF) != 0xA2) {
+                Toast.makeText(this, "氛围灯帧首字节必须是 A2", Toast.LENGTH_LONG).show();
+                return;
+            }
+            lastSerialFrame = frame;
+            String shown = bytesToHex(frame);
+            if (etSerSend != null) etSerSend.setText(shown);
+            serialClient.sendBytes(frame, "TX(HEX) → " + shown);
+            if (cbSerRepeat != null && cbSerRepeat.isChecked()) startSerialRepeatIfNeeded();
+            else stopSerialRepeat();
+            return;
+        }
+
+        if (serMode == SER_MODE_TFL) {
+            try {
+                JSONObject obj = new JSONObject(text);
+                if (!obj.has("tfl") && !obj.has("mode")) {
+                    Toast.makeText(this, "JSON 里需要包含 tfl 或 mode 字段", Toast.LENGTH_LONG).show();
+                    return;
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "JSON 格式错误：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                return;
+            }
+            byte[] frame = text.getBytes(StandardCharsets.UTF_8);
+            lastSerialFrame = frame;
+            serialClient.sendBytes(frame, "TX(JSON) → " + text);
+            if (cbSerRepeat != null && cbSerRepeat.isChecked()) startSerialRepeatIfNeeded();
+            else stopSerialRepeat();
+            return;
+        }
+
+        // 通用 UTF-8 文本模式
         if (cbSerNewline != null && cbSerNewline.isChecked()) text += "\r\n";
         serialClient.sendText(text);
-        etSerSend.setText("");
+        if (etSerSend != null) etSerSend.setText("");
     }
 
     private void connectSelectedBle() {
@@ -815,6 +1080,8 @@ public class MainActivity extends Activity {
             appendLog(tvSerLog, message);
         }
         @Override public void onScanCleared() {
+            stopSerialRepeat();
+            lastSerialFrame = null;
             serScanning = true;
             serReady = false;
             serDeviceLabels.clear();
@@ -842,11 +1109,13 @@ public class MainActivity extends Activity {
             appendLog(tvSerLog, message);
             Toast.makeText(MainActivity.this, "串口已连接，可以收发调试", Toast.LENGTH_SHORT).show();
             updateButtons();
+            startSerialRepeatIfNeeded();
         }
         @Override public void onReceive(String text) {
             appendLog(tvSerLog, "RX ← " + text.replace("\r", "\\r").replace("\n", "\\n"));
         }
         @Override public void onDisconnected(String message) {
+            stopSerialRepeat();
             serReady = false;
             if (tvSerStatus != null) tvSerStatus.setText(message);
             appendLog(tvSerLog, message);
@@ -866,6 +1135,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        stopSerialRepeat();
         if (usbFlasher != null) usbFlasher.close();
         if (bleClient != null) bleClient.close();
         if (serialClient != null) serialClient.close();
