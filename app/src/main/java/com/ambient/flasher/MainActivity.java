@@ -2,6 +2,7 @@ package com.ambient.flasher;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -77,6 +78,7 @@ public class MainActivity extends Activity {
         scroll.addView(root, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
 
+        // 顶部图标 + 标题
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -108,6 +110,7 @@ public class MainActivity extends Activity {
         sub.setTextColor(COL_GRAY);
         titleBox.addView(sub);
 
+        // Tab
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         root.addView(tabs);
@@ -134,6 +137,7 @@ public class MainActivity extends Activity {
         btnTabBle.setOnClickListener(v -> switchTab(false));
         tabs.addView(btnTabBle);
 
+        // 文件选择
         LinearLayout fileCard = makeCard();
         tvFile = new TextView(this);
         tvFile.setText("未选择固件文件");
@@ -147,6 +151,7 @@ public class MainActivity extends Activity {
         fileCard.addView(btnPickFile);
         root.addView(fileCard);
 
+        // OTG 面板
         panelOtg = makeCard();
         TextView otgInfo = new TextView(this);
         otgInfo.setText("OTG 烧录说明：\n• 合并固件 / USB 烧录包：地址填 0x0\n• APP 固件 app.bin：地址填 0x10000\n• ESP32-C3 未响应时：按住 BOOT 再复位/上电进入下载模式\n• 支持 ESP32-C3 原生 USB 或 CH340/CP2102 转接器");
@@ -190,16 +195,17 @@ public class MainActivity extends Activity {
         panelOtg.addView(tvOtgLog);
         root.addView(panelOtg);
 
+        // BLE 面板
         panelBle = makeCard();
         TextView bleInfo = new TextView(this);
-        bleInfo.setText("蓝牙 OTA 说明：\n• 仅选择 APP 固件 app.bin（≤1.5MB），不能选 merged 合并固件\n• 设备端需已烧录带 BLE OTA 的固件（v3.1+）\n• 自动扫描 CarDash-Ambient，通过 OTA 特征分块升级");
+        bleInfo.setText("蓝牙 OTA 说明：\n• 支持 3 个蓝牙名称：CarDash-Ambient（氛围灯）、TflLamp、Traffic Light（高德相关固件）\n• 仅选择 APP 固件 app.bin（≤1.5MB），不能选 merged 合并固件\n• 设备端需已烧录带 BLE OTA 的固件（新版固件）\n• 自动扫描并识别协议，通过 OTA 特征分块升级");
         bleInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         bleInfo.setTextColor(COL_GRAY);
         bleInfo.setLineSpacing(dp(2), 1f);
         bleInfo.setPadding(dp(2), dp(2), dp(2), dp(8));
         panelBle.addView(bleInfo);
 
-        btnBleScan = makeFullButton("扫描并连接 CarDash-Ambient", COL_BLUE);
+        btnBleScan = makeFullButton("扫描并连接设备（3个蓝牙名）", COL_BLUE);
         btnBleScan.setOnClickListener(v -> ensureBlePermissionsAndScan());
         panelBle.addView(btnBleScan);
 
