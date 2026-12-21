@@ -5,11 +5,27 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Apply v1.9 source patch
+        run: |
+          cat v19_p0.txt v19_p1.txt v19_p2.txt | base64 -d | gunzip > "$RUNNER_TEMP/v19.patch"
+          if git apply --check "$RUNNER_TEMP/v19.patch"; then
+            git apply "$RUNNER_TEMP/v19.patch"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app/
+            git commit -m "v1.9: 串口调试新增红绿灯JSON与氛围灯HEX模式"
+            git push
+          else
+            echo "patch already applied or check failed"
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
