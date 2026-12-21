@@ -44,11 +44,13 @@ public class MainActivity extends Activity {
     private EditText etAddress;
     private Button btnOtgFlash;
     private ProgressBar pbOtg;
+    private TextView tvOtgPct;
     private TextView tvOtgLog;
     private Button btnBleScan;
     private TextView tvBleStatus;
     private Button btnBleOta;
     private ProgressBar pbBle;
+    private TextView tvBlePct;
     private TextView tvBleLog;
 
     private volatile byte[] selectedData = null;
@@ -186,10 +188,7 @@ public class MainActivity extends Activity {
         panelOtg.addView(btnOtgFlash);
 
         pbOtg = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        pbOtg.setMax(100);
-        pbOtg.setProgress(0);
-        panelOtg.addView(pbOtg, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(10)));
+        tvOtgPct = addProgressRow(panelOtg, pbOtg, COL_BLUE);
 
         tvOtgLog = makeLogView();
         panelOtg.addView(tvOtgLog);
@@ -222,10 +221,7 @@ public class MainActivity extends Activity {
         panelBle.addView(btnBleOta);
 
         pbBle = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        pbBle.setMax(100);
-        pbBle.setProgress(0);
-        panelBle.addView(pbBle, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(10)));
+        tvBlePct = addProgressRow(panelBle, pbBle, COL_BLUE);
 
         tvBleLog = makeLogView();
         panelBle.addView(tvBleLog);
@@ -233,6 +229,40 @@ public class MainActivity extends Activity {
 
         setContentView(scroll);
         switchTab(true);
+    }
+
+    private TextView addProgressRow(LinearLayout parent, ProgressBar pb, int color) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rlp.setMargins(0, dp(8), 0, dp(4));
+        row.setLayoutParams(rlp);
+
+        pb.setMax(100);
+        pb.setProgress(0);
+        pb.setProgressDrawable(getResources().getDrawable(R.drawable.progress_bar_custom, getTheme()));
+        row.addView(pb, new LinearLayout.LayoutParams(0, dp(26), 1f));
+
+        TextView tv = new TextView(this);
+        tv.setText("0%");
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(color);
+        tv.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+        tv.setPadding(dp(10), 0, dp(2), 0);
+        row.addView(tv, new LinearLayout.LayoutParams(dp(72), dp(26)));
+
+        parent.addView(row);
+        return tv;
+    }
+
+    private void setProgressUi(ProgressBar pb, TextView pctView, int percent) {
+        if (percent < 0) percent = 0;
+        if (percent > 100) percent = 100;
+        if (pb != null) pb.setProgress(percent);
+        if (pctView != null) pctView.setText(percent + "%");
     }
 
     private LinearLayout makeCard() {
@@ -371,11 +401,11 @@ public class MainActivity extends Activity {
         }
         otgBusy = true;
         updateButtons();
-        pbOtg.setProgress(0);
+        setProgressUi(pbOtg, tvOtgPct, 0);
         tvOtgLog.setText("");
         usbFlasher.start(selectedData, address, new UsbEspFlasher.Callback() {
             @Override public void onLog(String message) { appendLog(tvOtgLog, message); }
-            @Override public void onProgress(int percent) { pbOtg.setProgress(percent); }
+            @Override public void onProgress(int percent) { setProgressUi(pbOtg, tvOtgPct, percent); }
             @Override public void onDone(boolean success, String message) {
                 otgBusy = false;
                 appendLog(tvOtgLog, message);
@@ -401,7 +431,7 @@ public class MainActivity extends Activity {
                 return;
             }
         }
-        pbBle.setProgress(0);
+        setProgressUi(pbBle, tvBlePct, 0);
         tvBleLog.setText("");
         bleClient.startScan();
     }
@@ -428,7 +458,7 @@ public class MainActivity extends Activity {
             return;
         }
         bleBusy = true;
-        pbBle.setProgress(0);
+        setProgressUi(pbBle, tvBlePct, 0);
         tvBleLog.setText("");
         updateButtons();
         bleClient.startOta(data);
@@ -444,7 +474,7 @@ public class MainActivity extends Activity {
             bleReady = ready;
             updateButtons();
         }
-        @Override public void onProgress(int percent) { pbBle.setProgress(percent); }
+        @Override public void onProgress(int percent) { setProgressUi(pbBle, tvBlePct, percent); }
         @Override public void onDone(boolean success, String message) {
             bleBusy = false;
             appendLog(tvBleLog, message);
@@ -454,7 +484,9 @@ public class MainActivity extends Activity {
     };
 
     private void appendLog(TextView tv, String line) {
-        if (tv == null) return;
+        if (tv == null || line == null) return;
+        // 进度已在进度条右侧显示百分比，日志不再刷百分比行
+        if (line.startsWith("已发送 ") || line.startsWith("写入进度 ")) return;
         String cur = tv.getText().toString();
         if (cur.length() > 7000) cur = cur.substring(cur.length() - 5000);
         tv.setText(cur.isEmpty() ? line : cur + "\n" + line);
