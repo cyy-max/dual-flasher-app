@@ -22,7 +22,9 @@ import android.os.ParcelUuid;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -41,6 +43,9 @@ public class BleOtaClient {
     public interface Listener {
         void onLog(String message);
         void onState(String message);
+        void onScanCleared();
+        void onDeviceFound(String label, String address);
+        void onScanFinished();
         void onReady(boolean ready);
         void onProgress(int percent);
         void onDone(boolean success, String message);
@@ -69,6 +74,8 @@ public class BleOtaClient {
     private BluetoothAdapter adapter;
     private BluetoothLeScanner scanner;
     private boolean scanning = false;
+    private final Map<String, BluetoothDevice> scannedDevices = new LinkedHashMap<>();
+    private final Map<String, String> scannedLabels = new LinkedHashMap<>();
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic writeChar;
     private BluetoothGattCharacteristic statusChar;
@@ -150,7 +157,10 @@ public class BleOtaClient {
                 return;
             }
             scanning = true;
-            listener.onState("正在扫描设备（CarDash-Ambient / TflLamp / Traffic Light）...");
+            scannedDevices.clear();
+            scannedLabels.clear();
+            listener.onScanCleared();
+            listener.onState("正在扫描附近设备（约4秒），扫到后请在列表里手动选择要连接的设备...");
             ScanSettings settings = new ScanSettings.Builder()
                     .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                     .build();
@@ -159,9 +169,15 @@ public class BleOtaClient {
                 if (scanning) {
                     scanning = false;
                     try { scanner.stopScan(scanCallback); } catch (Exception ignored) {}
-                    listener.onState("10秒内未发现设备（CarDash-Ambient / TflLamp / Traffic Light），确认设备已上电并靠近手机");
+                    int n = scannedDevices.size();
+                    if (n == 0) {
+                        listener.onState("未发现设备（CarDash-Ambient / TflLamp / Traffic Light），确认设备已上电并靠近手机后重试");
+                    } else {
+                        listener.onState("扫描完成，发现 " + n + " 个设备，请在列表中选择后点“连接所选蓝牙设备”");
+                    }
+                    listener.onScanFinished();
                 }
-            }, 10000);
+            }, 4500);
         } catch (SecurityException e) {
             scanning = false;
             listener.onState("缺少蓝牙扫描权限");
@@ -202,14 +218,15 @@ public class BleOtaClient {
                 }
             }
             if (!nameOk && !serviceOk) return;
-            if (scanning) {
-                scanning = false;
-                try { scanner.stopScan(this); } catch (Exception ignored) {}
-            }
-            final String found = name != null && !name.trim().isEmpty() ? name : "圆屏设备";
-            connectedLabel = found;
-            mainHandler.post(() -> listener.onState("发现 " + found + "，正在连接..."));
-            connectDevice(device);
+            final String addr = device.getAddress();
+            if (addr == null || scannedDevices.containsKey(addr)) return;
+            final String found = name != null && !name.trim().isEmpty() ? name.trim() : "圆屏设备";
+            scannedDevices.put(addr, device);
+            scannedLabels.put(addr, found);
+            mainHandler.post(() -> {
+                listener.onDeviceFound(found, addr);
+                listener.onState("发现 " + found + "（" + addr + "），请选择后点击连接");
+            });
         }
 
         @Override
@@ -218,6 +235,46 @@ public class BleOtaClient {
             mainHandler.post(() -> listener.onState("扫描失败，错误码 " + errorCode));
         }
     };
+
+    public void connectTo(String address) {
+        if (adapter == null) {
+            listener.onState("本机不支持蓝牙 BLE");
+            return;
+        }
+        if (address == null || address.trim().isEmpty()) {
+            listener.onState("请先在列表中选择设备");
+            return;
+        }
+        if (scanning) {
+            scanning = false;
+            try { if (scanner != null) scanner.stopScan(scanCallback); } catch (Exception ignored) {}
+            mainHandler.post(() -> listener.onScanFinished());
+        }
+        BluetoothDevice device = scannedDevices.get(address);
+        if (device == null) {
+            try { device = adapter.getRemoteDevice(address); } catch (Exception e) { device = null; }
+        }
+        if (device == null) {
+            listener.onState("设备地址无效，请重新扫描");
+            return;
+        }
+        String label = scannedLabels.get(address);
+        connectedLabel = (label != null && !label.isEmpty()) ? label : "圆屏设备";
+        closeGatt();
+        connected = false;
+        readyNotified = false;
+        charsFound = false;
+        mtuReady = false;
+        notifyReady = false;
+        protocol = PROTO_NONE;
+        writeChar = null;
+        statusChar = null;
+        tflCtrlChar = null;
+        tflDataChar = null;
+        listener.onReady(false);
+        listener.onState("正在连接 " + connectedLabel + "（" + address + "）...");
+        connectDevice(device);
+    }
 
     private void connectDevice(BluetoothDevice device) {
         try {
@@ -409,7 +466,7 @@ public class BleOtaClient {
             else ready = false;
         }
         if (!ready) {
-            listener.onDone(false, "蓝牙尚未连接/就绪，请先扫描连接 CarDash-Ambient / TflLamp / Traffic Light");
+            listener.onDone(false, "蓝牙尚未连接/就绪，请先扫描并在列表中选择设备，再点击“连接所选蓝牙设备”");
             return;
         }
         if (otaRunning) return;
@@ -448,10 +505,6 @@ public class BleOtaClient {
                 seq++;
                 final int pct = (int) (off * 100L / firmware.length);
                 mainHandler.post(() -> listener.onProgress(pct));
-                if (seq % 50 == 0) {
-                    final int s = seq;
-                    mainHandler.post(() -> listener.onLog("已发送 " + s + " 包 / " + pct + "%"));
-                }
             }
 
             mainHandler.post(() -> listener.onLog("数据发送完毕，等待设备校验固件..."));
@@ -497,10 +550,6 @@ public class BleOtaClient {
                 packets++;
                 final int pct = (int) (off * 100L / firmware.length);
                 mainHandler.post(() -> listener.onProgress(pct));
-                if (packets % 20 == 0) {
-                    final int p = packets;
-                    mainHandler.post(() -> listener.onLog("已发送 " + p + " 包 / " + pct + "%"));
-                }
             }
 
             mainHandler.post(() -> listener.onLog("数据发送完毕，等待设备校验固件..."));

@@ -15,17 +15,22 @@ import android.provider.OpenableColumns;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends Activity {
     private static final int REQ_BLE = 100;
@@ -47,6 +52,12 @@ public class MainActivity extends Activity {
     private TextView tvOtgPct;
     private TextView tvOtgLog;
     private Button btnBleScan;
+    private Spinner spBleDevices;
+    private Button btnBleConnect;
+    private final List<String> bleDeviceLabels = new ArrayList<>();
+    private final List<String> bleDeviceAddresses = new ArrayList<>();
+    private ArrayAdapter<String> bleDeviceAdapter;
+    private boolean bleScanning = false;
     private TextView tvBleStatus;
     private Button btnBleOta;
     private ProgressBar pbBle;
@@ -202,16 +213,34 @@ public class MainActivity extends Activity {
         // BLE 面板
         panelBle = makeCard();
         TextView bleInfo = new TextView(this);
-        bleInfo.setText("蓝牙 OTA 说明：\n• 支持 3 个蓝牙名称：CarDash-Ambient（氛围灯）、TflLamp、Traffic Light（高德相关固件）\n• 仅选择 APP 固件 app.bin（≤1.5MB），不能选 merged 合并固件\n• 设备端需已烧录带 BLE OTA 的固件（新版固件）\n• 自动扫描并识别协议，通过 OTA 特征分块升级");
+        bleInfo.setText("蓝牙 OTA 说明：\n• 支持 3 个蓝牙名称：CarDash-Ambient（氛围灯）、TflLamp、Traffic Light（高德相关固件）\n• 仅选择 APP 固件 app.bin（≤1.5MB），不能选 merged 合并固件\n• 设备端需已烧录带 BLE OTA 的固件（新版固件）\n• 先扫描附近设备，在列表里手动选择要连接的设备，再开始 OTA 升级");
         bleInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         bleInfo.setTextColor(COL_GRAY);
         bleInfo.setLineSpacing(dp(2), 1f);
         bleInfo.setPadding(dp(2), dp(2), dp(2), dp(8));
         panelBle.addView(bleInfo);
 
-        btnBleScan = makeFullButton("扫描并连接设备（3个蓝牙名）", COL_BLUE);
+        btnBleScan = makeFullButton("扫描附近蓝牙设备（约4秒）", COL_BLUE);
         btnBleScan.setOnClickListener(v -> ensureBlePermissionsAndScan());
         panelBle.addView(btnBleScan);
+
+        spBleDevices = new Spinner(this);
+        spBleDevices.setBackgroundColor(Color.WHITE);
+        bleDeviceAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, bleDeviceLabels);
+        bleDeviceAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spBleDevices.setAdapter(bleDeviceAdapter);
+        spBleDevices.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) { updateButtons(); }
+            @Override public void onNothingSelected(AdapterView<?> parent) { updateButtons(); }
+        });
+        LinearLayout.LayoutParams splp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
+        splp.setMargins(0, dp(4), 0, dp(2));
+        panelBle.addView(spBleDevices, splp);
+
+        btnBleConnect = makeFullButton("连接所选蓝牙设备", COL_BLUE);
+        btnBleConnect.setOnClickListener(v -> connectSelectedBle());
+        panelBle.addView(btnBleConnect);
 
         tvBleStatus = new TextView(this);
         tvBleStatus.setText("未连接");
@@ -270,13 +299,6 @@ public class MainActivity extends Activity {
         if (pctView != null) pctView.setText(percent + "%");
     }
 
-    private void switchTab(boolean otg) {
-        panelOtg.setVisibility(otg ? View.VISIBLE : View.GONE);
-        panelBle.setVisibility(otg ? View.GONE : View.VISIBLE);
-        btnTabOtg.setBackgroundColor(otg ? COL_BLUE : Color.rgb(120, 132, 145));
-        btnTabBle.setBackgroundColor(otg ? Color.rgb(120, 132, 145) : COL_BLUE);
-    }
-
     private LinearLayout makeCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -318,6 +340,13 @@ public class MainActivity extends Activity {
         lp.setMargins(0, dp(6), 0, dp(6));
         b.setLayoutParams(lp);
         return b;
+    }
+
+    private void switchTab(boolean otg) {
+        panelOtg.setVisibility(otg ? View.VISIBLE : View.GONE);
+        panelBle.setVisibility(otg ? View.GONE : View.VISIBLE);
+        btnTabOtg.setBackgroundColor(otg ? COL_BLUE : Color.rgb(120, 132, 145));
+        btnTabBle.setBackgroundColor(otg ? Color.rgb(120, 132, 145) : COL_BLUE);
     }
 
     private void pickFile() {
@@ -426,9 +455,10 @@ public class MainActivity extends Activity {
     private void updateButtons() {
         boolean hasFile = selectedData != null;
         if (btnOtgFlash != null) btnOtgFlash.setEnabled(hasFile && !otgBusy);
-        if (btnBleScan != null) btnBleScan.setEnabled(!bleBusy);
+        if (btnBleScan != null) btnBleScan.setEnabled(!bleBusy && !bleScanning);
+        if (btnBleConnect != null) btnBleConnect.setEnabled(!bleBusy && !bleScanning && !bleDeviceAddresses.isEmpty());
         if (btnBleOta != null) btnBleOta.setEnabled(hasFile && bleReady && !bleBusy);
-        if (btnPickFile != null) btnPickFile.setEnabled(!otgBusy && !bleBusy);
+        if (btnPickFile != null) btnPickFile.setEnabled(!otgBusy && !bleBusy && !bleScanning);
     }
 
     private void startOtgFlash() {
@@ -485,6 +515,18 @@ public class MainActivity extends Activity {
         bleClient.startScan();
     }
 
+    private void connectSelectedBle() {
+        if (bleDeviceAddresses.isEmpty()) {
+            Toast.makeText(this, "请先扫描附近蓝牙设备", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int pos = spBleDevices.getSelectedItemPosition();
+        if (pos < 0 || pos >= bleDeviceAddresses.size()) pos = 0;
+        String address = bleDeviceAddresses.get(pos);
+        setProgressUi(pbBle, tvBlePct, 0);
+        bleClient.connectTo(address);
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -518,6 +560,25 @@ public class MainActivity extends Activity {
         @Override public void onState(String message) {
             tvBleStatus.setText(message);
             appendLog(tvBleLog, message);
+        }
+        @Override public void onScanCleared() {
+            bleScanning = true;
+            bleDeviceLabels.clear();
+            bleDeviceAddresses.clear();
+            if (bleDeviceAdapter != null) bleDeviceAdapter.notifyDataSetChanged();
+            bleReady = false;
+            updateButtons();
+        }
+        @Override public void onDeviceFound(String label, String address) {
+            bleDeviceLabels.add(label + "  [" + address + "]");
+            bleDeviceAddresses.add(address);
+            if (bleDeviceAdapter != null) bleDeviceAdapter.notifyDataSetChanged();
+            if (spBleDevices != null && spBleDevices.getSelectedItemPosition() < 0) spBleDevices.setSelection(0);
+            updateButtons();
+        }
+        @Override public void onScanFinished() {
+            bleScanning = false;
+            updateButtons();
         }
         @Override public void onReady(boolean ready) {
             bleReady = ready;
