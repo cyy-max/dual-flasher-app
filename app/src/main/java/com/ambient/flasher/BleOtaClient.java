@@ -44,8 +44,9 @@ public class BleOtaClient {
         void onLog(String message);
         void onState(String message);
         void onScanCleared();
-        void onDeviceFound(String label, String address);
+        void onDeviceFound(String label, String address, boolean otaHint);
         void onScanFinished();
+        void onOtaUnsupported(String message);
         void onReady(boolean ready);
         void onProgress(int percent);
         void onDone(boolean success, String message);
@@ -76,6 +77,7 @@ public class BleOtaClient {
     private boolean scanning = false;
     private final Map<String, BluetoothDevice> scannedDevices = new LinkedHashMap<>();
     private final Map<String, String> scannedLabels = new LinkedHashMap<>();
+    private final Map<String, Boolean> scannedOtaHints = new LinkedHashMap<>();
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic writeChar;
     private BluetoothGattCharacteristic statusChar;
@@ -159,8 +161,9 @@ public class BleOtaClient {
             scanning = true;
             scannedDevices.clear();
             scannedLabels.clear();
+            scannedOtaHints.clear();
             listener.onScanCleared();
-            listener.onState("正在扫描附近设备（约4秒），扫到后请在列表里手动选择要连接的设备...");
+            listener.onState("正在扫描附近全部 BLE 设备（约4秒），扫到后请在列表里手动选择要连接的设备...");
             ScanSettings settings = new ScanSettings.Builder()
                     .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                     .build();
@@ -170,10 +173,12 @@ public class BleOtaClient {
                     scanning = false;
                     try { scanner.stopScan(scanCallback); } catch (Exception ignored) {}
                     int n = scannedDevices.size();
+                    int otaCount = 0;
+                    for (Boolean b : scannedOtaHints.values()) if (Boolean.TRUE.equals(b)) otaCount++;
                     if (n == 0) {
-                        listener.onState("未发现设备（CarDash-Ambient / TflLamp / Traffic Light），确认设备已上电并靠近手机后重试");
+                        listener.onState("未发现附近 BLE 设备，确认设备已上电并靠近手机后重试");
                     } else {
-                        listener.onState("扫描完成，发现 " + n + " 个设备，请在列表中选择后点“连接所选蓝牙设备”");
+                        listener.onState("扫描完成，发现 " + n + " 个 BLE 设备（其中 " + otaCount + " 个检测到 OTA 服务），请在列表中选择后点“连接所选蓝牙设备”");
                     }
                     listener.onScanFinished();
                 }
@@ -217,15 +222,28 @@ public class BleOtaClient {
                     if (name == null || name.trim().isEmpty()) name = rawMatch;
                 }
             }
-            if (!nameOk && !serviceOk) return;
+            // 方案2：不再过滤名称，附近所有 BLE 设备都返回；otaHint 仅用于“只显示带 OTA 服务的设备”开关
+            final boolean otaHint = nameOk || serviceOk;
             final String addr = device.getAddress();
-            if (addr == null || scannedDevices.containsKey(addr)) return;
-            final String found = name != null && !name.trim().isEmpty() ? name.trim() : "圆屏设备";
+            if (addr == null) return;
+            final String found = name != null && !name.trim().isEmpty() ? name.trim() : "未命名设备";
+            String oldLabel = scannedLabels.get(addr);
+            if (oldLabel != null) {
+                boolean oldOta = Boolean.TRUE.equals(scannedOtaHints.get(addr));
+                boolean newOta = oldOta || otaHint;
+                String newLabel = ("未命名设备".equals(oldLabel) && !"未命名设备".equals(found)) ? found : oldLabel;
+                if (newOta == oldOta && newLabel.equals(oldLabel)) return;
+                scannedLabels.put(addr, newLabel);
+                scannedOtaHints.put(addr, newOta);
+                mainHandler.post(() -> listener.onDeviceFound(newLabel, addr, newOta));
+                return;
+            }
             scannedDevices.put(addr, device);
             scannedLabels.put(addr, found);
+            scannedOtaHints.put(addr, otaHint);
             mainHandler.post(() -> {
-                listener.onDeviceFound(found, addr);
-                listener.onState("发现 " + found + "（" + addr + "），请选择后点击连接");
+                listener.onDeviceFound(found, addr, otaHint);
+                if (otaHint) listener.onLog("发现带 OTA 提示的设备：" + found + "（" + addr + "）");
             });
         }
 
@@ -360,7 +378,11 @@ public class BleOtaClient {
             }
 
             if (protocol == PROTO_NONE) {
-                mainHandler.post(() -> listener.onState("未找到 OTA 服务：确认设备是 CarDash-Ambient / TflLamp / Traffic Light，且已烧录带 OTA 的固件"));
+                closeGatt();
+                mainHandler.post(() -> {
+                    listener.onReady(false);
+                    listener.onOtaUnsupported("该设备没有 OTA 服务，不支持蓝牙 OTA 烧录");
+                });
                 return;
             }
 

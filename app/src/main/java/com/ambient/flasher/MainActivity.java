@@ -18,6 +18,7 @@ import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -34,6 +35,7 @@ import java.util.List;
 
 public class MainActivity extends Activity {
     private static final int REQ_BLE = 100;
+    private static final int REQ_SER = 101;
     private static final int REQ_FILE = 200;
     private static final int COL_BLUE = Color.rgb(0, 120, 200);
     private static final int COL_GREEN = Color.rgb(0, 155, 95);
@@ -44,16 +46,23 @@ public class MainActivity extends Activity {
     private Button btnPickFile;
     private Button btnTabOtg;
     private Button btnTabBle;
+    private LinearLayout fileCard;
     private LinearLayout panelOtg;
     private LinearLayout panelBle;
+    private LinearLayout panelSerial;
+    private Button btnTabSerial;
     private EditText etAddress;
     private Button btnOtgFlash;
     private ProgressBar pbOtg;
     private TextView tvOtgPct;
     private TextView tvOtgLog;
     private Button btnBleScan;
+    private CheckBox cbOnlyOta;
     private Spinner spBleDevices;
     private Button btnBleConnect;
+    private final List<String> allBleLabels = new ArrayList<>();
+    private final List<String> allBleAddresses = new ArrayList<>();
+    private final List<Boolean> allBleOtaHints = new ArrayList<>();
     private final List<String> bleDeviceLabels = new ArrayList<>();
     private final List<String> bleDeviceAddresses = new ArrayList<>();
     private ArrayAdapter<String> bleDeviceAdapter;
@@ -64,10 +73,26 @@ public class MainActivity extends Activity {
     private TextView tvBlePct;
     private TextView tvBleLog;
 
+    private Button btnSerScan;
+    private Spinner spSerDevices;
+    private Button btnSerConnect;
+    private final List<String> serDeviceLabels = new ArrayList<>();
+    private final List<String> serDeviceAddresses = new ArrayList<>();
+    private ArrayAdapter<String> serDeviceAdapter;
+    private boolean serScanning = false;
+    private volatile boolean serReady = false;
+    private TextView tvSerStatus;
+    private EditText etSerSend;
+    private CheckBox cbSerNewline;
+    private Button btnSerSend;
+    private Button btnSerClear;
+    private TextView tvSerLog;
+
     private volatile byte[] selectedData = null;
     private volatile String selectedName = "";
     private UsbEspFlasher usbFlasher;
     private BleOtaClient bleClient;
+    private BleSerialClient serialClient;
     private boolean otgBusy = false;
     private boolean bleReady = false;
     private boolean bleBusy = false;
@@ -83,6 +108,7 @@ public class MainActivity extends Activity {
         buildUi();
         usbFlasher = new UsbEspFlasher(this);
         bleClient = new BleOtaClient(this, bleListener);
+        serialClient = new BleSerialClient(this, serListener);
         updateButtons();
     }
 
@@ -123,7 +149,7 @@ public class MainActivity extends Activity {
         titleBox.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("USB OTG 烧录 + BLE 蓝牙 OTA");
+        sub.setText("USB OTG 烧录 + BLE 蓝牙 OTA + 蓝牙串口调试");
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         sub.setTextColor(COL_GRAY);
         titleBox.addView(sub);
@@ -136,27 +162,38 @@ public class MainActivity extends Activity {
         btnTabOtg = new Button(this);
         btnTabOtg.setText("OTG 烧录");
         btnTabOtg.setAllCaps(false);
-        btnTabOtg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        btnTabOtg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         btnTabOtg.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        lp1.setMargins(0, 0, dp(4), 0);
+        lp1.setMargins(0, 0, dp(3), 0);
         btnTabOtg.setLayoutParams(lp1);
-        btnTabOtg.setOnClickListener(v -> switchTab(true));
+        btnTabOtg.setOnClickListener(v -> switchTab(0));
         tabs.addView(btnTabOtg);
 
         btnTabBle = new Button(this);
         btnTabBle.setText("蓝牙 OTA");
         btnTabBle.setAllCaps(false);
-        btnTabBle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        btnTabBle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         btnTabBle.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        lp2.setMargins(dp(4), 0, 0, 0);
+        lp2.setMargins(dp(3), 0, dp(3), 0);
         btnTabBle.setLayoutParams(lp2);
-        btnTabBle.setOnClickListener(v -> switchTab(false));
+        btnTabBle.setOnClickListener(v -> switchTab(1));
         tabs.addView(btnTabBle);
 
+        btnTabSerial = new Button(this);
+        btnTabSerial.setText("串口调试");
+        btnTabSerial.setAllCaps(false);
+        btnTabSerial.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btnTabSerial.setTextColor(Color.WHITE);
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        lp3.setMargins(dp(3), 0, 0, 0);
+        btnTabSerial.setLayoutParams(lp3);
+        btnTabSerial.setOnClickListener(v -> switchTab(2));
+        tabs.addView(btnTabSerial);
+
         // 文件选择
-        LinearLayout fileCard = makeCard();
+        fileCard = makeCard();
         tvFile = new TextView(this);
         tvFile.setText("未选择固件文件");
         tvFile.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -213,7 +250,7 @@ public class MainActivity extends Activity {
         // BLE 面板
         panelBle = makeCard();
         TextView bleInfo = new TextView(this);
-        bleInfo.setText("蓝牙 OTA 说明：\n• 支持 3 个蓝牙名称：CarDash-Ambient（氛围灯）、TflLamp、Traffic Light（高德相关固件）\n• 仅选择 APP 固件 app.bin（≤1.5MB），不能选 merged 合并固件\n• 设备端需已烧录带 BLE OTA 的固件（新版固件）\n• 先扫描附近设备，在列表里手动选择要连接的设备，再开始 OTA 升级");
+        bleInfo.setText("蓝牙 OTA 说明：\n• 扫描附近全部 BLE 设备，在列表里手动选择；勾选“只显示带 OTA 服务的设备”可按广播服务/已知设备名过滤\n• 支持 CarDash-Ambient（氛围灯）、TflLamp、Traffic Light（高德相关固件）协议\n• 仅选择 APP 固件 app.bin（≤1.5MB），不能选 merged 合并固件\n• 设备端需已烧录带 BLE OTA 的固件；连接后会自动校验 OTA 服务，不支持会提示无法升级");
         bleInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         bleInfo.setTextColor(COL_GRAY);
         bleInfo.setLineSpacing(dp(2), 1f);
@@ -223,6 +260,14 @@ public class MainActivity extends Activity {
         btnBleScan = makeFullButton("扫描附近蓝牙设备（约4秒）", COL_BLUE);
         btnBleScan.setOnClickListener(v -> ensureBlePermissionsAndScan());
         panelBle.addView(btnBleScan);
+
+        cbOnlyOta = new CheckBox(this);
+        cbOnlyOta.setText("只显示带 OTA 服务的设备");
+        cbOnlyOta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        cbOnlyOta.setTextColor(COL_DARK);
+        cbOnlyOta.setPadding(dp(2), dp(2), dp(2), dp(2));
+        cbOnlyOta.setOnCheckedChangeListener((buttonView, isChecked) -> refreshBleDeviceList(true));
+        panelBle.addView(cbOnlyOta);
 
         spBleDevices = new Spinner(this);
         spBleDevices.setBackgroundColor(Color.WHITE);
@@ -261,8 +306,84 @@ public class MainActivity extends Activity {
         panelBle.addView(tvBleLog);
         root.addView(panelBle);
 
+        // 蓝牙串口调试面板
+        panelSerial = makeCard();
+        TextView serInfo = new TextView(this);
+        serInfo.setText("蓝牙串口调试说明：\n• 支持 NUS 串口服务（6E400001…，写 6E400002 / 通知 6E400005 或 6E400003）\n• 兼容 FFE0/FFE1 串口，并自动识别其它带可写+通知特征的 BLE 串口模块\n• 以 UTF-8 文本收发，接收内容实时显示在下方");
+        serInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        serInfo.setTextColor(COL_GRAY);
+        serInfo.setLineSpacing(dp(2), 1f);
+        serInfo.setPadding(dp(2), dp(2), dp(2), dp(8));
+        panelSerial.addView(serInfo);
+
+        btnSerScan = makeFullButton("扫描附近蓝牙设备（约4秒）", COL_BLUE);
+        btnSerScan.setOnClickListener(v -> ensureBlePermissionsAndSerialScan());
+        panelSerial.addView(btnSerScan);
+
+        spSerDevices = new Spinner(this);
+        spSerDevices.setBackgroundColor(Color.WHITE);
+        serDeviceAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, serDeviceLabels);
+        serDeviceAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spSerDevices.setAdapter(serDeviceAdapter);
+        spSerDevices.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) { updateButtons(); }
+            @Override public void onNothingSelected(AdapterView<?> parent) { updateButtons(); }
+        });
+        LinearLayout.LayoutParams serSpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
+        serSpLp.setMargins(0, dp(4), 0, dp(2));
+        panelSerial.addView(spSerDevices, serSpLp);
+
+        btnSerConnect = makeFullButton("连接所选串口设备", COL_BLUE);
+        btnSerConnect.setOnClickListener(v -> connectSelectedSerial());
+        panelSerial.addView(btnSerConnect);
+
+        tvSerStatus = new TextView(this);
+        tvSerStatus.setText("未连接");
+        tvSerStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tvSerStatus.setTextColor(COL_DARK);
+        tvSerStatus.setGravity(Gravity.CENTER);
+        tvSerStatus.setPadding(dp(4), dp(8), dp(4), dp(6));
+        panelSerial.addView(tvSerStatus);
+
+        LinearLayout sendRow = new LinearLayout(this);
+        sendRow.setOrientation(LinearLayout.HORIZONTAL);
+        sendRow.setGravity(Gravity.CENTER_VERTICAL);
+        etSerSend = new EditText(this);
+        etSerSend.setHint("输入要发送的内容（UTF-8）");
+        etSerSend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        etSerSend.setSingleLine(true);
+        sendRow.addView(etSerSend, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        btnSerSend = new Button(this);
+        btnSerSend.setText("发送");
+        btnSerSend.setAllCaps(false);
+        btnSerSend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btnSerSend.setTextColor(Color.WHITE);
+        btnSerSend.setBackgroundColor(COL_GREEN);
+        btnSerSend.setOnClickListener(v -> sendSerialText());
+        LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(dp(84), dp(48));
+        sendLp.setMargins(dp(6), 0, 0, 0);
+        sendRow.addView(btnSerSend, sendLp);
+        panelSerial.addView(sendRow);
+
+        cbSerNewline = new CheckBox(this);
+        cbSerNewline.setText("发送时自动加回车换行 (\\r\\n)");
+        cbSerNewline.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        cbSerNewline.setTextColor(COL_DARK);
+        cbSerNewline.setChecked(true);
+        cbSerNewline.setPadding(dp(2), dp(2), dp(2), dp(2));
+        panelSerial.addView(cbSerNewline);
+
+        btnSerClear = makeFullButton("清空接收记录", Color.rgb(120, 132, 145));
+        btnSerClear.setOnClickListener(v -> { if (tvSerLog != null) tvSerLog.setText(""); });
+        panelSerial.addView(btnSerClear);
+
+        tvSerLog = makeLogView();
+        panelSerial.addView(tvSerLog);
+        root.addView(panelSerial);
+
         setContentView(scroll);
-        switchTab(true);
+        switchTab(0);
     }
 
     private TextView addProgressRow(LinearLayout parent, ProgressBar pb, int color) {
@@ -343,10 +464,18 @@ public class MainActivity extends Activity {
     }
 
     private void switchTab(boolean otg) {
-        panelOtg.setVisibility(otg ? View.VISIBLE : View.GONE);
-        panelBle.setVisibility(otg ? View.GONE : View.VISIBLE);
-        btnTabOtg.setBackgroundColor(otg ? COL_BLUE : Color.rgb(120, 132, 145));
-        btnTabBle.setBackgroundColor(otg ? Color.rgb(120, 132, 145) : COL_BLUE);
+        switchTab(otg ? 0 : 1);
+    }
+
+    private void switchTab(int tab) {
+        panelOtg.setVisibility(tab == 0 ? View.VISIBLE : View.GONE);
+        panelBle.setVisibility(tab == 1 ? View.VISIBLE : View.GONE);
+        if (panelSerial != null) panelSerial.setVisibility(tab == 2 ? View.VISIBLE : View.GONE);
+        if (fileCard != null) fileCard.setVisibility(tab == 2 ? View.GONE : View.VISIBLE);
+        int gray = Color.rgb(120, 132, 145);
+        btnTabOtg.setBackgroundColor(tab == 0 ? COL_BLUE : gray);
+        btnTabBle.setBackgroundColor(tab == 1 ? COL_BLUE : gray);
+        if (btnTabSerial != null) btnTabSerial.setBackgroundColor(tab == 2 ? COL_BLUE : gray);
     }
 
     private void pickFile() {
@@ -459,6 +588,9 @@ public class MainActivity extends Activity {
         if (btnBleConnect != null) btnBleConnect.setEnabled(!bleBusy && !bleScanning && !bleDeviceAddresses.isEmpty());
         if (btnBleOta != null) btnBleOta.setEnabled(hasFile && bleReady && !bleBusy);
         if (btnPickFile != null) btnPickFile.setEnabled(!otgBusy && !bleBusy && !bleScanning);
+        if (btnSerScan != null) btnSerScan.setEnabled(!serScanning);
+        if (btnSerConnect != null) btnSerConnect.setEnabled(!serScanning && !serDeviceAddresses.isEmpty());
+        if (btnSerSend != null) btnSerSend.setEnabled(serReady);
     }
 
     private void startOtgFlash() {
@@ -515,6 +647,70 @@ public class MainActivity extends Activity {
         bleClient.startScan();
     }
 
+    private void refreshBleDeviceList(boolean showEmptyToast) {
+        bleDeviceLabels.clear();
+        bleDeviceAddresses.clear();
+        boolean onlyOta = cbOnlyOta != null && cbOnlyOta.isChecked();
+        for (int i = 0; i < allBleAddresses.size(); i++) {
+            boolean isOta = i < allBleOtaHints.size() && Boolean.TRUE.equals(allBleOtaHints.get(i));
+            if (!onlyOta || isOta) {
+                bleDeviceLabels.add(allBleLabels.get(i) + "  [" + allBleAddresses.get(i) + "]");
+                bleDeviceAddresses.add(allBleAddresses.get(i));
+            }
+        }
+        if (bleDeviceAdapter != null) bleDeviceAdapter.notifyDataSetChanged();
+        if (spBleDevices != null && !bleDeviceAddresses.isEmpty()) spBleDevices.setSelection(0);
+        if (showEmptyToast && onlyOta && bleDeviceAddresses.isEmpty() && !allBleAddresses.isEmpty()) {
+            Toast.makeText(this, "当前扫描到的设备里没有检测到带 OTA 服务的设备", Toast.LENGTH_SHORT).show();
+        }
+        updateButtons();
+    }
+
+    private void ensureBlePermissionsAndSerialScan() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        Manifest.permission.BLUETOOTH_SCAN,
+                        Manifest.permission.BLUETOOTH_CONNECT
+                }, REQ_SER);
+                return;
+            }
+        } else {
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, REQ_SER);
+                return;
+            }
+        }
+        if (tvSerLog != null) tvSerLog.setText("");
+        serialClient.startScan();
+    }
+
+    private void connectSelectedSerial() {
+        if (serDeviceAddresses.isEmpty()) {
+            Toast.makeText(this, "请先扫描附近蓝牙设备", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int pos = spSerDevices.getSelectedItemPosition();
+        if (pos < 0 || pos >= serDeviceAddresses.size()) pos = 0;
+        serialClient.connectTo(serDeviceAddresses.get(pos));
+    }
+
+    private void sendSerialText() {
+        if (!serReady) {
+            Toast.makeText(this, "串口未连接或未就绪", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String text = etSerSend.getText().toString();
+        if (text.isEmpty()) {
+            Toast.makeText(this, "请输入要发送的内容", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (cbSerNewline != null && cbSerNewline.isChecked()) text += "\r\n";
+        serialClient.sendText(text);
+        etSerSend.setText("");
+    }
+
     private void connectSelectedBle() {
         if (bleDeviceAddresses.isEmpty()) {
             Toast.makeText(this, "请先扫描附近蓝牙设备", Toast.LENGTH_SHORT).show();
@@ -535,6 +731,11 @@ public class MainActivity extends Activity {
             for (int r : grantResults) if (r != PackageManager.PERMISSION_GRANTED) ok = false;
             if (ok) bleClient.startScan();
             else tvBleStatus.setText("缺少蓝牙权限，无法扫描");
+        } else if (requestCode == REQ_SER) {
+            boolean ok = grantResults.length > 0;
+            for (int r : grantResults) if (r != PackageManager.PERMISSION_GRANTED) ok = false;
+            if (ok) serialClient.startScan();
+            else if (tvSerStatus != null) tvSerStatus.setText("缺少蓝牙权限，无法扫描");
         }
     }
 
@@ -563,21 +764,35 @@ public class MainActivity extends Activity {
         }
         @Override public void onScanCleared() {
             bleScanning = true;
-            bleDeviceLabels.clear();
-            bleDeviceAddresses.clear();
-            if (bleDeviceAdapter != null) bleDeviceAdapter.notifyDataSetChanged();
+            allBleLabels.clear();
+            allBleAddresses.clear();
+            allBleOtaHints.clear();
+            refreshBleDeviceList(false);
             bleReady = false;
             updateButtons();
         }
-        @Override public void onDeviceFound(String label, String address) {
-            bleDeviceLabels.add(label + "  [" + address + "]");
-            bleDeviceAddresses.add(address);
-            if (bleDeviceAdapter != null) bleDeviceAdapter.notifyDataSetChanged();
-            if (spBleDevices != null && spBleDevices.getSelectedItemPosition() < 0) spBleDevices.setSelection(0);
-            updateButtons();
+        @Override public void onDeviceFound(String label, String address, boolean otaHint) {
+            int idx = allBleAddresses.indexOf(address);
+            if (idx >= 0) {
+                allBleLabels.set(idx, label);
+                allBleOtaHints.set(idx, otaHint);
+            } else {
+                allBleLabels.add(label);
+                allBleAddresses.add(address);
+                allBleOtaHints.add(otaHint);
+            }
+            refreshBleDeviceList(false);
         }
         @Override public void onScanFinished() {
             bleScanning = false;
+            refreshBleDeviceList(false);
+            updateButtons();
+        }
+        @Override public void onOtaUnsupported(String message) {
+            bleReady = false;
+            tvBleStatus.setText(message);
+            appendLog(tvBleLog, message);
+            Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
             updateButtons();
         }
         @Override public void onReady(boolean ready) {
@@ -589,6 +804,52 @@ public class MainActivity extends Activity {
             bleBusy = false;
             appendLog(tvBleLog, message);
             Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+            updateButtons();
+        }
+    };
+
+    private final BleSerialClient.Listener serListener = new BleSerialClient.Listener() {
+        @Override public void onLog(String message) { appendLog(tvSerLog, message); }
+        @Override public void onState(String message) {
+            if (tvSerStatus != null) tvSerStatus.setText(message);
+            appendLog(tvSerLog, message);
+        }
+        @Override public void onScanCleared() {
+            serScanning = true;
+            serReady = false;
+            serDeviceLabels.clear();
+            serDeviceAddresses.clear();
+            if (serDeviceAdapter != null) serDeviceAdapter.notifyDataSetChanged();
+            updateButtons();
+        }
+        @Override public void onDeviceFound(String label, String address) {
+            String item = label + "  [" + address + "]";
+            if (!serDeviceLabels.contains(item)) {
+                serDeviceLabels.add(item);
+                serDeviceAddresses.add(address);
+                if (serDeviceAdapter != null) serDeviceAdapter.notifyDataSetChanged();
+                if (spSerDevices != null && spSerDevices.getSelectedItemPosition() < 0) spSerDevices.setSelection(0);
+            }
+            updateButtons();
+        }
+        @Override public void onScanFinished() {
+            serScanning = false;
+            updateButtons();
+        }
+        @Override public void onConnected(String message) {
+            serReady = true;
+            if (tvSerStatus != null) tvSerStatus.setText(message);
+            appendLog(tvSerLog, message);
+            Toast.makeText(MainActivity.this, "串口已连接，可以收发调试", Toast.LENGTH_SHORT).show();
+            updateButtons();
+        }
+        @Override public void onReceive(String text) {
+            appendLog(tvSerLog, "RX ← " + text.replace("\r", "\\r").replace("\n", "\\n"));
+        }
+        @Override public void onDisconnected(String message) {
+            serReady = false;
+            if (tvSerStatus != null) tvSerStatus.setText(message);
+            appendLog(tvSerLog, message);
             updateButtons();
         }
     };
@@ -607,6 +868,7 @@ public class MainActivity extends Activity {
         super.onDestroy();
         if (usbFlasher != null) usbFlasher.close();
         if (bleClient != null) bleClient.close();
+        if (serialClient != null) serialClient.close();
     }
 
     private int dp(int v) {
