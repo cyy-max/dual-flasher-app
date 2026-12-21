@@ -61,6 +61,11 @@ public class MainActivity extends Activity {
     private boolean bleReady = false;
     private boolean bleBusy = false;
 
+    private static final int FW_UNKNOWN = 0;
+    private static final int FW_BLE = 1;
+    private static final int FW_OTG = 2;
+    private int detectedFwType = FW_UNKNOWN;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -265,6 +270,13 @@ public class MainActivity extends Activity {
         if (pctView != null) pctView.setText(percent + "%");
     }
 
+    private void switchTab(boolean otg) {
+        panelOtg.setVisibility(otg ? View.VISIBLE : View.GONE);
+        panelBle.setVisibility(otg ? View.GONE : View.VISIBLE);
+        btnTabOtg.setBackgroundColor(otg ? COL_BLUE : Color.rgb(120, 132, 145));
+        btnTabBle.setBackgroundColor(otg ? Color.rgb(120, 132, 145) : COL_BLUE);
+    }
+
     private LinearLayout makeCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -306,13 +318,6 @@ public class MainActivity extends Activity {
         lp.setMargins(0, dp(6), 0, dp(6));
         b.setLayoutParams(lp);
         return b;
-    }
-
-    private void switchTab(boolean otg) {
-        panelOtg.setVisibility(otg ? View.VISIBLE : View.GONE);
-        panelBle.setVisibility(otg ? View.GONE : View.VISIBLE);
-        btnTabOtg.setBackgroundColor(otg ? COL_BLUE : Color.rgb(120, 132, 145));
-        btnTabBle.setBackgroundColor(otg ? Color.rgb(120, 132, 145) : COL_BLUE);
     }
 
     private void pickFile() {
@@ -360,18 +365,62 @@ public class MainActivity extends Activity {
             if (bytes.length == 0) throw new Exception("文件为空");
             selectedData = bytes;
             selectedName = name;
-            final String msg = "已选择：" + name + "  （" + bytes.length + " 字节）";
+            final int fwType = detectFirmwareType(bytes);
+            detectedFwType = fwType;
+            final String typeText;
+            if (fwType == FW_OTG) typeText = "OTG 合并固件（USB 烧录，地址 0x0）";
+            else if (fwType == FW_BLE) typeText = "蓝牙 OTA 固件（app-only）";
+            else typeText = "未知固件（可能是普通 app 固件，无法自动判断）";
+            final String msg = "已选择：" + name + "  （" + bytes.length + " 字节）\n自动识别：" + typeText;
             runOnUiThread(() -> {
                 tvFile.setText(msg);
+                if (fwType == FW_OTG) {
+                    switchTab(true);
+                    etAddress.setText("0x0");
+                    Toast.makeText(MainActivity.this, "识别为 OTG 固件，已自动切换到 OTG 烧录", Toast.LENGTH_SHORT).show();
+                } else if (fwType == FW_BLE) {
+                    switchTab(false);
+                    Toast.makeText(MainActivity.this, "识别为蓝牙固件，已自动切换到蓝牙 OTA", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(MainActivity.this, "无法自动识别固件类型，请手动选择烧录方式", Toast.LENGTH_LONG).show();
+                }
                 updateButtons();
             });
         } catch (Exception e) {
             final String err = e.getMessage();
+            detectedFwType = FW_UNKNOWN;
             runOnUiThread(() -> {
                 tvFile.setText("读取失败：" + err);
                 updateButtons();
             });
         }
+    }
+
+    private boolean isValidPartitionTableAt0x8000(byte[] d) {
+        if (d == null || d.length < 0x8000 + 32) return false;
+        if ((d[0x8000] & 0xFF) != 0xAA || (d[0x8001] & 0xFF) != 0x50) return false;
+        int valid = 0;
+        for (int i = 0; i < 8; i++) {
+            int p = 0x8000 + i * 32;
+            if (p + 32 > d.length) break;
+            if ((d[p] & 0xFF) != 0xAA || (d[p + 1] & 0xFF) != 0x50) continue;
+            int type = d[p + 2] & 0xFF;
+            int off = (d[p + 4] & 0xFF) | ((d[p + 5] & 0xFF) << 8) | ((d[p + 6] & 0xFF) << 16) | ((d[p + 7] & 0xFF) << 24);
+            int size = (d[p + 8] & 0xFF) | ((d[p + 9] & 0xFF) << 8) | ((d[p + 10] & 0xFF) << 16) | ((d[p + 11] & 0xFF) << 24);
+            if (type <= 0x7F && off >= 0x9000 && off <= 0x3F0000 && size > 0 && size <= 0x400000) valid++;
+        }
+        return valid >= 2;
+    }
+
+    private int detectFirmwareType(byte[] d) {
+        if (d == null || d.length < 0x20 || (d[0] & 0xFF) != 0xE9) return FW_UNKNOWN;
+        // OTG 合并包：0x0 是 bootloader，0x8000 是分区表，0x10000 是 app
+        if (d.length > 0x10020 && (d[0x10000] & 0xFF) == 0xE9 && isValidPartitionTableAt0x8000(d)) {
+            return FW_OTG;
+        }
+        // 蓝牙 OTA 包：只有 app 本体（app-only），没有 0x8000 分区表
+        if (d.length <= 0x180000) return FW_BLE;
+        return FW_UNKNOWN;
     }
 
     private void updateButtons() {
