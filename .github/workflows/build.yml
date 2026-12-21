@@ -5,11 +5,25 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Apply v1.8 source patch
+        run: |
+          cat v18_p1.txt v18_p2.txt v18_p3.txt v18_p4.txt | base64 -d | gunzip > "$RUNNER_TEMP/v18.patch"
+          if git apply --check "$RUNNER_TEMP/v18.patch"; then
+            git apply "$RUNNER_TEMP/v18.patch"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app/
+            git commit -m "v1.8: 全部BLE扫描+OTA过滤开关+蓝牙串口调试"
+            git push
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
