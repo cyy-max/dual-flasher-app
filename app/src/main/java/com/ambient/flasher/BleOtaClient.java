@@ -323,12 +323,13 @@ public class BleOtaClient {
                 System.arraycopy(firmware, off, pkt, 3, len);
                 sendAndWait(0x02, pkt);
                 off += len;
-                seq++;
                 final int pct = (int) (off * 100L / firmware.length);
+                final int sentSeq = seq;
                 mainHandler.post(() -> listener.onProgress(pct));
                 if (seq % 50 == 0) {
-                    mainHandler.post(() -> listener.onLog("已发送 " + seq + " 包 / " + pct + "%"));
+                    mainHandler.post(() -> listener.onLog("已发送 " + sentSeq + " 包 / " + pct + "%"));
                 }
+                seq++;
             }
 
             mainHandler.post(() -> listener.onLog("数据发送完毕，等待设备校验固件..."));
