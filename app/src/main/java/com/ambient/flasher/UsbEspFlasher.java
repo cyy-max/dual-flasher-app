@@ -35,9 +35,9 @@ public class UsbEspFlasher {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private UsbSerialDriver pendingDriver;
-    private byte[] pendingData;
-    private int pendingAddress;
-    private Callback pendingCallback;
+    private volatile byte[] pendingData;
+    private volatile int pendingAddress;
+    private volatile Callback pendingCallback;
     private boolean receiverRegistered = false;
 
     private final BroadcastReceiver permissionReceiver = new BroadcastReceiver() {
@@ -53,10 +53,14 @@ public class UsbEspFlasher {
             pendingData = null;
             pendingCallback = null;
             if (driver == null || data == null || cb == null) return;
-            if (granted && usbManager.hasPermission(driver.getDevice())) {
+            if (!granted) {
+                postDone(cb, false, "USB 权限未授予（系统回调 granted=false）");
+                return;
+            }
+            if (usbManager.hasPermission(driver.getDevice())) {
                 startThread(driver, data, address, cb);
             } else {
-                postDone(cb, false, "USB 权限被拒绝");
+                postDone(cb, false, "系统已允许，但 USB 权限尚未生效，请重新插拔 OTG 线后再试");
             }
         }
     };
@@ -105,7 +109,7 @@ public class UsbEspFlasher {
             Intent intent = new Intent(ACTION_USB_PERMISSION).setPackage(context.getPackageName());
             PendingIntent pi = PendingIntent.getBroadcast(
                     context, 0, intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
             usbManager.requestPermission(device, pi);
             return;
         }
