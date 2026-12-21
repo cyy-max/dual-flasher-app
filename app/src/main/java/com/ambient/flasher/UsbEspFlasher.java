@@ -169,6 +169,33 @@ public class UsbEspFlasher {
         } catch (Exception ignored) {}
     }
 
+    private void disableWatchdogs(UsbSerialPort port) throws IOException {
+        // ESP32-C3 原生 USB Serial/JTAG 下，复位进入 ROM 后看门狗不会自动清除，需按 esptool 的方式关闭/自动喂狗
+        writeReg(port, 0x600080A8, 0x50D83AA1, -1, 0); // WDTWPROTECT unlock
+        writeReg(port, 0x60008090, 0, -1, 0);          // WDTCONFIG0 = 0
+        writeReg(port, 0x600080A8, 0, -1, 0);          // relock
+        writeReg(port, 0x600080B0, 0x8F1D312A, -1, 0); // SWD unlock
+        int swdConf = readReg(port, 0x600080AC, 3000);
+        writeReg(port, 0x600080AC, swdConf | 0x80000000, -1, 0); // enable auto feed
+        writeReg(port, 0x600080B0, 0, -1, 0);          // relock
+    }
+
+    private void writeReg(UsbSerialPort port, int addr, int value, int mask, int delayUs) throws IOException {
+        byte[] d = new byte[16];
+        put32(d, 0, addr);
+        put32(d, 4, value);
+        put32(d, 8, mask);
+        put32(d, 12, delayUs);
+        command(port, 0x09, d, 0, 3000);
+    }
+
+    private int readReg(UsbSerialPort port, int addr, int timeoutMs) throws IOException {
+        byte[] d = new byte[4];
+        put32(d, 0, addr);
+        command(port, 0x0A, d, 0, timeoutMs);
+        return lastResponseValue;
+    }
+
     private void flashThread(UsbSerialDriver driver, byte[] data, int address, Callback cb) {
         UsbSerialPort port = null;
         try {
@@ -207,9 +234,25 @@ public class UsbEspFlasher {
             }
             if (!synced) throw new IOException("无法进入 ESP32 下载模式，请确认已按住 BOOT 再复位，或检查 TX/RX 接线");
 
+            if (usbJtag) {
+                postLog(cb, "握手成功，关闭 RTC/SWD 看门狗...");
+                disableWatchdogs(port);
+            }
             postLog(cb, "握手成功，配置 SPI Flash...");
             byte[] attach = new byte[8];
             command(port, 0x0D, attach, 0, 3000);
+            try {
+                byte[] flashParams = new byte[24];
+                put32(flashParams, 0, 0);
+                put32(flashParams, 4, 4 * 1024 * 1024);
+                put32(flashParams, 8, 64 * 1024);
+                put32(flashParams, 12, 4 * 1024);
+                put32(flashParams, 16, 256);
+                put32(flashParams, 20, 0xFFFF);
+                command(port, 0x0B, flashParams, 0, 3000);
+            } catch (IOException e) {
+                postLog(cb, "SPI 参数设置被忽略：" + e.getMessage());
+            }
 
             int totalSize = data.length;
             int blockSize = FLASH_BLOCK_SIZE;
@@ -223,7 +266,7 @@ public class UsbEspFlasher {
             put32(begin, 8, blockSize);
             put32(begin, 12, address);
             put32(begin, 16, 0);
-            command(port, 0x02, begin, 0, 60000);
+            command(port, 0x02, begin, 0, 120000);
 
             postLog(cb, "开始写入，共 " + numBlocks + " 块...");
             byte[] payload = new byte[16 + blockSize];
@@ -276,6 +319,7 @@ public class UsbEspFlasher {
     private byte[] rxBuf = new byte[256];
     private int rxPos = 0;
     private int rxLen = 0;
+    private int lastResponseValue = 0;
 
     private int readByte(UsbSerialPort port, int timeoutMs) throws IOException {
         if (rxPos < rxLen) return rxBuf[rxPos++] & 0xFF;
@@ -351,6 +395,7 @@ public class UsbEspFlasher {
             int rcmd = resp[1] & 0xFF;
             if (rcmd != cmd) continue;
             int rsize = (resp[2] & 0xFF) | ((resp[3] & 0xFF) << 8);
+            lastResponseValue = (resp[4] & 0xFF) | ((resp[5] & 0xFF) << 8) | ((resp[6] & 0xFF) << 16) | ((resp[7] & 0xFF) << 24);
             if (resp.length < 8 + rsize) continue;
             byte[] payload = Arrays.copyOfRange(resp, 8, 8 + rsize);
             if (payload.length >= 2 && payload[0] != 0) {
