@@ -1,0 +1,467 @@
+package com.ambient.flasher;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.OpenableColumns;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+
+public class MainActivity extends Activity {
+    private static final int REQ_BLE = 100;
+    private static final int REQ_FILE = 200;
+    private static final int COL_BLUE = Color.rgb(0, 120, 200);
+    private static final int COL_GREEN = Color.rgb(0, 155, 95);
+    private static final int COL_GRAY = Color.rgb(90, 104, 118);
+    private static final int COL_DARK = Color.rgb(20, 32, 44);
+
+    private TextView tvFile;
+    private Button btnPickFile;
+    private Button btnTabOtg;
+    private Button btnTabBle;
+    private LinearLayout panelOtg;
+    private LinearLayout panelBle;
+    private EditText etAddress;
+    private Button btnOtgFlash;
+    private ProgressBar pbOtg;
+    private TextView tvOtgLog;
+    private Button btnBleScan;
+    private TextView tvBleStatus;
+    private Button btnBleOta;
+    private ProgressBar pbBle;
+    private TextView tvBleLog;
+
+    private volatile byte[] selectedData = null;
+    private volatile String selectedName = "";
+    private UsbEspFlasher usbFlasher;
+    private BleOtaClient bleClient;
+    private boolean otgBusy = false;
+    private boolean bleReady = false;
+    private boolean bleBusy = false;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        buildUi();
+        usbFlasher = new UsbEspFlasher(this);
+        bleClient = new BleOtaClient(this, bleListener);
+        updateButtons();
+    }
+
+    private void buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.rgb(242, 246, 250));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(18), dp(16), dp(24));
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(0, 0, 0, dp(12));
+        root.addView(header);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_flasher);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(68), dp(68)));
+        header.addView(icon);
+
+        LinearLayout titleBox = new LinearLayout(this);
+        titleBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.setMargins(dp(12), 0, 0, 0);
+        titleBox.setLayoutParams(tlp);
+        header.addView(titleBox);
+
+        TextView title = new TextView(this);
+        title.setText("ESP32 双模烧录器");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(COL_DARK);
+        titleBox.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("USB OTG 烧录 + BLE 蓝牙 OTA");
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        sub.setTextColor(COL_GRAY);
+        titleBox.addView(sub);
+
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(tabs);
+
+        btnTabOtg = new Button(this);
+        btnTabOtg.setText("OTG 烧录");
+        btnTabOtg.setAllCaps(false);
+        btnTabOtg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        btnTabOtg.setTextColor(Color.WHITE);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        lp1.setMargins(0, 0, dp(4), 0);
+        btnTabOtg.setLayoutParams(lp1);
+        btnTabOtg.setOnClickListener(v -> switchTab(true));
+        tabs.addView(btnTabOtg);
+
+        btnTabBle = new Button(this);
+        btnTabBle.setText("蓝牙 OTA");
+        btnTabBle.setAllCaps(false);
+        btnTabBle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        btnTabBle.setTextColor(Color.WHITE);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        lp2.setMargins(dp(4), 0, 0, 0);
+        btnTabBle.setLayoutParams(lp2);
+        btnTabBle.setOnClickListener(v -> switchTab(false));
+        tabs.addView(btnTabBle);
+
+        LinearLayout fileCard = makeCard();
+        tvFile = new TextView(this);
+        tvFile.setText("未选择固件文件");
+        tvFile.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tvFile.setTextColor(COL_DARK);
+        tvFile.setPadding(dp(4), dp(2), dp(4), dp(8));
+        fileCard.addView(tvFile);
+
+        btnPickFile = makeFullButton("选择固件文件 (.bin)", COL_BLUE);
+        btnPickFile.setOnClickListener(v -> pickFile());
+        fileCard.addView(btnPickFile);
+        root.addView(fileCard);
+
+        panelOtg = makeCard();
+        TextView otgInfo = new TextView(this);
+        otgInfo.setText("OTG 烧录说明：\n• 合并固件 / USB 烧录包：地址填 0x0\n• APP 固件 app.bin：地址填 0x10000\n• ESP32-C3 未响应时：按住 BOOT 再复位/上电进入下载模式\n• 支持 ESP32-C3 原生 USB 或 CH340/CP2102 转接器");
+        otgInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        otgInfo.setTextColor(COL_GRAY);
+        otgInfo.setLineSpacing(dp(2), 1f);
+        otgInfo.setPadding(dp(2), dp(2), dp(2), dp(8));
+        panelOtg.addView(otgInfo);
+
+        LinearLayout addrRow = new LinearLayout(this);
+        addrRow.setOrientation(LinearLayout.HORIZONTAL);
+        addrRow.setGravity(Gravity.CENTER_VERTICAL);
+        panelOtg.addView(addrRow);
+
+        TextView addrLabel = new TextView(this);
+        addrLabel.setText("烧录地址：");
+        addrLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        addrLabel.setTextColor(COL_DARK);
+        addrRow.addView(addrLabel);
+
+        etAddress = new EditText(this);
+        etAddress.setText("0x0");
+        etAddress.setHint("0x0 或 0x10000");
+        etAddress.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        etAddress.setSingleLine(true);
+        LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        etAddress.setLayoutParams(al);
+        addrRow.addView(etAddress);
+
+        btnOtgFlash = makeFullButton("开始 OTG USB 烧录", COL_GREEN);
+        btnOtgFlash.setOnClickListener(v -> startOtgFlash());
+        panelOtg.addView(btnOtgFlash);
+
+        pbOtg = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pbOtg.setMax(100);
+        pbOtg.setProgress(0);
+        panelOtg.addView(pbOtg, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(10)));
+
+        tvOtgLog = makeLogView();
+        panelOtg.addView(tvOtgLog);
+        root.addView(panelOtg);
+
+        panelBle = makeCard();
+        TextView bleInfo = new TextView(this);
+        bleInfo.setText("蓝牙 OTA 说明：\n• 仅选择 APP 固件 app.bin（≤1.5MB），不能选 merged 合并固件\n• 设备端需已烧录带 BLE OTA 的固件（v3.1+）\n• 自动扫描 CarDash-Ambient，通过 OTA 特征分块升级");
+        bleInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        bleInfo.setTextColor(COL_GRAY);
+        bleInfo.setLineSpacing(dp(2), 1f);
+        bleInfo.setPadding(dp(2), dp(2), dp(2), dp(8));
+        panelBle.addView(bleInfo);
+
+        btnBleScan = makeFullButton("扫描并连接 CarDash-Ambient", COL_BLUE);
+        btnBleScan.setOnClickListener(v -> ensureBlePermissionsAndScan());
+        panelBle.addView(btnBleScan);
+
+        tvBleStatus = new TextView(this);
+        tvBleStatus.setText("未连接");
+        tvBleStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tvBleStatus.setTextColor(COL_DARK);
+        tvBleStatus.setGravity(Gravity.CENTER);
+        tvBleStatus.setPadding(dp(4), dp(8), dp(4), dp(6));
+        panelBle.addView(tvBleStatus);
+
+        btnBleOta = makeFullButton("开始蓝牙 OTA 烧录", COL_GREEN);
+        btnBleOta.setOnClickListener(v -> startBleOta());
+        panelBle.addView(btnBleOta);
+
+        pbBle = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pbBle.setMax(100);
+        pbBle.setProgress(0);
+        panelBle.addView(pbBle, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(10)));
+
+        tvBleLog = makeLogView();
+        panelBle.addView(tvBleLog);
+        root.addView(panelBle);
+
+        setContentView(scroll);
+        switchTab(true);
+    }
+
+    private LinearLayout makeCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(Color.WHITE);
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(10), 0, 0);
+        card.setLayoutParams(lp);
+        card.setElevation(dp(2));
+        return card;
+    }
+
+    private TextView makeLogView() {
+        TextView tv = new TextView(this);
+        tv.setText("");
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextColor(Color.rgb(35, 52, 68));
+        tv.setBackgroundColor(Color.rgb(236, 243, 249));
+        tv.setPadding(dp(8), dp(8), dp(8), dp(8));
+        tv.setLineSpacing(dp(1), 1f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(8), 0, 0);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private Button makeFullButton(String text, int bg) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        b.setTextColor(Color.WHITE);
+        b.setBackgroundColor(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
+        lp.setMargins(0, dp(6), 0, dp(6));
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void switchTab(boolean otg) {
+        panelOtg.setVisibility(otg ? View.VISIBLE : View.GONE);
+        panelBle.setVisibility(otg ? View.GONE : View.VISIBLE);
+        btnTabOtg.setBackgroundColor(otg ? COL_BLUE : Color.rgb(120, 132, 145));
+        btnTabBle.setBackgroundColor(otg ? Color.rgb(120, 132, 145) : COL_BLUE);
+    }
+
+    private void pickFile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQ_FILE);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_FILE && resultCode == RESULT_OK && data != null) {
+            Uri uri = data.getData();
+            if (uri == null) return;
+            tvFile.setText("正在读取固件...");
+            updateButtons();
+            new Thread(() -> loadFile(uri), "load-firmware").start();
+        }
+    }
+
+    private void loadFile(Uri uri) {
+        String name = "firmware.bin";
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String n = c.getString(idx);
+                    if (n != null) name = n;
+                }
+            }
+        } catch (Exception ignored) {}
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            if (in == null) throw new Exception("无法打开文件");
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > 4 * 1024 * 1024) throw new Exception("文件超过 4MB，不是 ESP32-C3 固件");
+                out.write(buf, 0, n);
+            }
+            byte[] bytes = out.toByteArray();
+            if (bytes.length == 0) throw new Exception("文件为空");
+            selectedData = bytes;
+            selectedName = name;
+            final String msg = "已选择：" + name + "  （" + bytes.length + " 字节）";
+            runOnUiThread(() -> {
+                tvFile.setText(msg);
+                updateButtons();
+            });
+        } catch (Exception e) {
+            final String err = e.getMessage();
+            runOnUiThread(() -> {
+                tvFile.setText("读取失败：" + err);
+                updateButtons();
+            });
+        }
+    }
+
+    private void updateButtons() {
+        boolean hasFile = selectedData != null;
+        if (btnOtgFlash != null) btnOtgFlash.setEnabled(hasFile && !otgBusy);
+        if (btnBleScan != null) btnBleScan.setEnabled(!bleBusy);
+        if (btnBleOta != null) btnBleOta.setEnabled(hasFile && bleReady && !bleBusy);
+        if (btnPickFile != null) btnPickFile.setEnabled(!otgBusy && !bleBusy);
+    }
+
+    private void startOtgFlash() {
+        if (selectedData == null) {
+            Toast.makeText(this, "请先选择固件文件", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String addrText = etAddress.getText().toString().trim();
+        int address;
+        try {
+            address = Integer.decode(addrText);
+        } catch (Exception e) {
+            Toast.makeText(this, "地址格式不对，例如 0x0 或 0x10000", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (address < 0 || address > 0x3F0000) {
+            Toast.makeText(this, "地址超出范围", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        otgBusy = true;
+        updateButtons();
+        pbOtg.setProgress(0);
+        tvOtgLog.setText("");
+        usbFlasher.start(selectedData, address, new UsbEspFlasher.Callback() {
+            @Override public void onLog(String message) { appendLog(tvOtgLog, message); }
+            @Override public void onProgress(int percent) { pbOtg.setProgress(percent); }
+            @Override public void onDone(boolean success, String message) {
+                otgBusy = false;
+                appendLog(tvOtgLog, message);
+                Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+                updateButtons();
+            }
+        });
+    }
+
+    private void ensureBlePermissionsAndScan() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        Manifest.permission.BLUETOOTH_SCAN,
+                        Manifest.permission.BLUETOOTH_CONNECT
+                }, REQ_BLE);
+                return;
+            }
+        } else {
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, REQ_BLE);
+                return;
+            }
+        }
+        pbBle.setProgress(0);
+        tvBleLog.setText("");
+        bleClient.startScan();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_BLE) {
+            boolean ok = grantResults.length > 0;
+            for (int r : grantResults) if (r != PackageManager.PERMISSION_GRANTED) ok = false;
+            if (ok) bleClient.startScan();
+            else tvBleStatus.setText("缺少蓝牙权限，无法扫描");
+        }
+    }
+
+    private void startBleOta() {
+        byte[] data = selectedData;
+        if (data == null) {
+            Toast.makeText(this, "请先选择 APP 固件 app.bin", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (data.length > 0x180000) {
+            Toast.makeText(this, "固件超过 1.5MB，蓝牙 OTA 只能升级 app.bin", Toast.LENGTH_LONG).show();
+            return;
+        }
+        bleBusy = true;
+        pbBle.setProgress(0);
+        tvBleLog.setText("");
+        updateButtons();
+        bleClient.startOta(data);
+    }
+
+    private final BleOtaClient.Listener bleListener = new BleOtaClient.Listener() {
+        @Override public void onLog(String message) { appendLog(tvBleLog, message); }
+        @Override public void onState(String message) {
+            tvBleStatus.setText(message);
+            appendLog(tvBleLog, message);
+        }
+        @Override public void onReady(boolean ready) {
+            bleReady = ready;
+            updateButtons();
+        }
+        @Override public void onProgress(int percent) { pbBle.setProgress(percent); }
+        @Override public void onDone(boolean success, String message) {
+            bleBusy = false;
+            appendLog(tvBleLog, message);
+            Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+            updateButtons();
+        }
+    };
+
+    private void appendLog(TextView tv, String line) {
+        if (tv == null) return;
+        String cur = tv.getText().toString();
+        if (cur.length() > 7000) cur = cur.substring(cur.length() - 5000);
+        tv.setText(cur.isEmpty() ? line : cur + "\n" + line);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (usbFlasher != null) usbFlasher.close();
+        if (bleClient != null) bleClient.close();
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+}
