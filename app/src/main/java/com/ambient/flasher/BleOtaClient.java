@@ -21,11 +21,22 @@ import android.os.Looper;
 import android.os.ParcelUuid;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.CRC32;
 
+/**
+ * 蓝牙 OTA 客户端，兼容三种圆屏蓝牙名称：
+ *   1. CarDash-Ambient（氛围灯）：service 885caa10-...0001，写 0004 / 状态通知 0005
+ *   2. TflLamp 与 Traffic Light（高德相关固件）：service 6e4f0001-...，控制 6e4f0002-... / 数据 6e4f0003-...
+ *
+ * 氛围灯协议：01+size(4LE) 开始；02+seq(2LE)+data 数据块；03 结束；04 中止。
+ * TflLamp / Traffic Light 协议：01+size(4LE)+crc32(4LE) 开始；数据直接 offset(4LE)+data；
+ *                              02 结束；03 中止；两者通过控制特征 notify 应答（81/82/83/84）。
+ */
 public class BleOtaClient {
     public interface Listener {
         void onLog(String message);
@@ -36,10 +47,20 @@ public class BleOtaClient {
     }
 
     private static final String NAME_PREFIX = "CarDash-Ambient";
+    private static final String[] EXTRA_NAMES = {"TflLamp", "Traffic Light"};
+
     private static final UUID SERVICE_UUID = UUID.fromString("885caa10-1230-4ef2-960f-c9ae53dc0001");
     private static final UUID OTA_WRITE_UUID = UUID.fromString("885caa10-1230-4ef2-960f-c9ae53dc0004");
     private static final UUID OTA_STATUS_UUID = UUID.fromString("885caa10-1230-4ef2-960f-c9ae53dc0005");
+
+    private static final UUID TFL_OTA_SERVICE_UUID = UUID.fromString("6e4f0001-7a2b-4c3d-9e8f-1a2b3c4d5e6f");
+    private static final UUID TFL_OTA_CTRL_UUID = UUID.fromString("6e4f0002-7a2b-4c3d-9e8f-1a2b3c4d5e6f");
+    private static final UUID TFL_OTA_DATA_UUID = UUID.fromString("6e4f0003-7a2b-4c3d-9e8f-1a2b3c4d5e6f");
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+
+    private static final int PROTO_NONE = 0;
+    private static final int PROTO_AMBIENT = 1;
+    private static final int PROTO_TFL = 2;
 
     private final Context context;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -51,6 +72,10 @@ public class BleOtaClient {
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic writeChar;
     private BluetoothGattCharacteristic statusChar;
+    private BluetoothGattCharacteristic tflCtrlChar;
+    private BluetoothGattCharacteristic tflDataChar;
+    private volatile int protocol = PROTO_NONE;
+    private String connectedLabel = "设备";
     private volatile boolean connected = false;
     private volatile boolean readyNotified = false;
     private volatile boolean charsFound = false;
@@ -63,12 +88,38 @@ public class BleOtaClient {
     private volatile CountDownLatch ackLatch;
     private volatile int ackCmd = -1;
     private volatile int ackStatus = -1;
+    private volatile int lastWriteStatus = 0;
 
     public BleOtaClient(Context context, Listener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
         BluetoothManager bm = (BluetoothManager) this.context.getSystemService(Context.BLUETOOTH_SERVICE);
         this.adapter = bm != null ? bm.getAdapter() : null;
+    }
+
+    private static boolean matchesName(String n) {
+        if (n == null) return false;
+        String t = n.trim();
+        if (t.startsWith(NAME_PREFIX)) return true;
+        for (String dn : EXTRA_NAMES) {
+            if (dn.equalsIgnoreCase(t)) return true;
+        }
+        return false;
+    }
+
+    private static String matchNameInRaw(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        if (raw.contains(NAME_PREFIX)) return NAME_PREFIX;
+        for (String dn : EXTRA_NAMES) {
+            if (raw.contains(dn)) return dn;
+        }
+        return null;
+    }
+
+    private static String protocolLabel(int p) {
+        if (p == PROTO_TFL) return "TflLamp / Traffic Light";
+        if (p == PROTO_AMBIENT) return "CarDash-Ambient";
+        return "未识别";
     }
 
     public void startScan() {
@@ -86,8 +137,11 @@ public class BleOtaClient {
         charsFound = false;
         mtuReady = false;
         notifyReady = false;
+        protocol = PROTO_NONE;
         writeChar = null;
         statusChar = null;
+        tflCtrlChar = null;
+        tflDataChar = null;
         listener.onReady(false);
         try {
             scanner = adapter.getBluetoothLeScanner();
@@ -96,7 +150,7 @@ public class BleOtaClient {
                 return;
             }
             scanning = true;
-            listener.onState("正在扫描 CarDash-Ambient...");
+            listener.onState("正在扫描设备（CarDash-Ambient / TflLamp / Traffic Light）...");
             ScanSettings settings = new ScanSettings.Builder()
                     .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                     .build();
@@ -105,7 +159,7 @@ public class BleOtaClient {
                 if (scanning) {
                     scanning = false;
                     try { scanner.stopScan(scanCallback); } catch (Exception ignored) {}
-                    listener.onState("10秒内未发现设备，确认设备已上电并靠近手机");
+                    listener.onState("10秒内未发现设备（CarDash-Ambient / TflLamp / Traffic Light），确认设备已上电并靠近手机");
                 }
             }, 10000);
         } catch (SecurityException e) {
@@ -121,17 +175,30 @@ public class BleOtaClient {
             if (device == null) return;
             String name = null;
             try { name = device.getName(); } catch (SecurityException ignored) {}
-            if (name == null && result.getScanRecord() != null) {
-                name = result.getScanRecord().getDeviceName();
-            }
-            boolean nameOk = name != null && name.startsWith(NAME_PREFIX);
+            String advName = result.getScanRecord() != null ? result.getScanRecord().getDeviceName() : null;
+            String rawAscii = "";
             boolean serviceOk = false;
             if (result.getScanRecord() != null) {
+                if (name == null && advName != null) name = advName;
+                byte[] raw = result.getScanRecord().getBytes();
+                if (raw != null) rawAscii = new String(raw, StandardCharsets.ISO_8859_1);
                 List<ParcelUuid> uuids = result.getScanRecord().getServiceUuids();
                 if (uuids != null) {
                     for (ParcelUuid pu : uuids) {
-                        if (SERVICE_UUID.equals(pu.getUuid())) { serviceOk = true; break; }
+                        UUID u = pu.getUuid();
+                        if (SERVICE_UUID.equals(u) || TFL_OTA_SERVICE_UUID.equals(u)) {
+                            serviceOk = true;
+                            break;
+                        }
                     }
+                }
+            }
+            boolean nameOk = matchesName(name) || matchesName(advName);
+            if (!nameOk) {
+                String rawMatch = matchNameInRaw(rawAscii);
+                if (rawMatch != null) {
+                    nameOk = true;
+                    if (name == null || name.trim().isEmpty()) name = rawMatch;
                 }
             }
             if (!nameOk && !serviceOk) return;
@@ -139,7 +206,8 @@ public class BleOtaClient {
                 scanning = false;
                 try { scanner.stopScan(this); } catch (Exception ignored) {}
             }
-            final String found = name != null ? name : NAME_PREFIX;
+            final String found = name != null && !name.trim().isEmpty() ? name : "圆屏设备";
+            connectedLabel = found;
             mainHandler.post(() -> listener.onState("发现 " + found + "，正在连接..."));
             connectDevice(device);
         }
@@ -172,6 +240,7 @@ public class BleOtaClient {
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connected = false;
                 readyNotified = false;
+                charsFound = false;
                 mainHandler.post(() -> listener.onReady(false));
                 failLatches();
                 if (otaRunning) {
@@ -195,21 +264,49 @@ public class BleOtaClient {
                 mainHandler.post(() -> listener.onState("发现服务失败 status=" + status));
                 return;
             }
-            BluetoothGattService svc = g.getService(SERVICE_UUID);
-            if (svc == null) {
-                mainHandler.post(() -> listener.onState("未找到氛围灯服务 UUID"));
+            protocol = PROTO_NONE;
+            charsFound = false;
+            notifyReady = false;
+            writeChar = null;
+            statusChar = null;
+            tflCtrlChar = null;
+            tflDataChar = null;
+
+            // 1) 先尝试旧氛围灯 OTA 服务（CarDash-Ambient）
+            BluetoothGattService ambientSvc = g.getService(SERVICE_UUID);
+            if (ambientSvc != null) {
+                BluetoothGattCharacteristic wc = ambientSvc.getCharacteristic(OTA_WRITE_UUID);
+                BluetoothGattCharacteristic sc = ambientSvc.getCharacteristic(OTA_STATUS_UUID);
+                if (wc != null && sc != null) {
+                    protocol = PROTO_AMBIENT;
+                    writeChar = wc;
+                    statusChar = sc;
+                    charsFound = true;
+                    enableNotify(g, sc);
+                }
+            }
+
+            // 2) 再尝试 TflLamp / Traffic Light 新 OTA 服务
+            if (protocol == PROTO_NONE) {
+                BluetoothGattService tflSvc = g.getService(TFL_OTA_SERVICE_UUID);
+                if (tflSvc != null) {
+                    BluetoothGattCharacteristic cc = tflSvc.getCharacteristic(TFL_OTA_CTRL_UUID);
+                    BluetoothGattCharacteristic dc = tflSvc.getCharacteristic(TFL_OTA_DATA_UUID);
+                    if (cc != null && dc != null) {
+                        protocol = PROTO_TFL;
+                        tflCtrlChar = cc;
+                        tflDataChar = dc;
+                        charsFound = true;
+                        enableNotify(g, cc);
+                    }
+                }
+            }
+
+            if (protocol == PROTO_NONE) {
+                mainHandler.post(() -> listener.onState("未找到 OTA 服务：确认设备是 CarDash-Ambient / TflLamp / Traffic Light，且已烧录带 OTA 的固件"));
                 return;
             }
-            BluetoothGattCharacteristic wc = svc.getCharacteristic(OTA_WRITE_UUID);
-            BluetoothGattCharacteristic sc = svc.getCharacteristic(OTA_STATUS_UUID);
-            if (wc == null || sc == null) {
-                mainHandler.post(() -> listener.onState("设备不支持 BLE OTA，请先烧录带 OTA 的固件（v3.1+）"));
-                return;
-            }
-            writeChar = wc;
-            statusChar = sc;
-            charsFound = true;
-            enableNotify(g, sc);
+
             if (!mtuReady) {
                 mainHandler.postDelayed(() -> { mtuReady = true; maybeReady(); }, 1200);
             } else {
@@ -221,12 +318,16 @@ public class BleOtaClient {
         public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor descriptor, int status) {
             if (descriptor != null && CCCD_UUID.equals(descriptor.getUuid())) {
                 notifyReady = status == BluetoothGatt.GATT_SUCCESS;
+                if (!notifyReady) {
+                    mainHandler.post(() -> listener.onState("开启 OTA 通知失败，请重试扫描连接"));
+                }
                 maybeReady();
             }
         }
 
         @Override
         public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic ch, int status) {
+            lastWriteStatus = status;
             CountDownLatch l = writeLatch;
             if (l != null) l.countDown();
         }
@@ -245,8 +346,17 @@ public class BleOtaClient {
 
     private void handleNotification(byte[] value) {
         if (value == null || value.length < 2) return;
-        ackCmd = value[0] & 0xFF;
-        ackStatus = value[1] & 0xFF;
+        int cmd = value[0] & 0xFF;
+        int st = value[1] & 0xFF;
+        ackCmd = cmd;
+        ackStatus = st;
+        if (protocol == PROTO_TFL && cmd == 0x83) {
+            long a = value.length >= 6 ? getLe32(value, 2) : 0;
+            long b = value.length >= 10 ? getLe32(value, 6) : 0;
+            mainHandler.post(() -> listener.onLog("设备 OTA 错误：错误码 " + st + "（已收 " + a + " / " + b + "）"));
+        } else if (protocol == PROTO_TFL && cmd == 0x84) {
+            mainHandler.post(() -> listener.onLog("设备状态应答：state=" + st));
+        }
         CountDownLatch l = ackLatch;
         if (l != null) l.countDown();
     }
@@ -277,7 +387,8 @@ public class BleOtaClient {
             readyNotified = true;
             mainHandler.post(() -> {
                 listener.onReady(true);
-                listener.onState("已连接，MTU=" + negotiatedMtu + "，可以开始蓝牙 OTA");
+                listener.onState("已连接 " + connectedLabel + "（" + protocolLabel(protocol) + "），MTU="
+                        + negotiatedMtu + "，可以开始蓝牙 OTA");
             });
         }
     }
@@ -291,21 +402,31 @@ public class BleOtaClient {
             listener.onDone(false, "APP 固件超过 1.5MB 分区上限，请确认选的是 app.bin 而不是合并固件");
             return;
         }
-        if (!connected || !readyNotified || writeChar == null || statusChar == null) {
-            listener.onDone(false, "蓝牙尚未连接/就绪，请先扫描连接 CarDash-Ambient");
+        boolean ready = connected && readyNotified && charsFound;
+        if (ready) {
+            if (protocol == PROTO_TFL) ready = (tflCtrlChar != null && tflDataChar != null);
+            else if (protocol == PROTO_AMBIENT) ready = (writeChar != null && statusChar != null);
+            else ready = false;
+        }
+        if (!ready) {
+            listener.onDone(false, "蓝牙尚未连接/就绪，请先扫描连接 CarDash-Ambient / TflLamp / Traffic Light");
             return;
         }
         if (otaRunning) return;
         otaRunning = true;
-        new Thread(() -> otaThread(firmware), "ble-ota").start();
+        final int proto = protocol;
+        new Thread(() -> {
+            if (proto == PROTO_TFL) otaThreadTfl(firmware);
+            else otaThreadAmbient(firmware);
+        }, "ble-ota").start();
     }
 
-    private void otaThread(byte[] firmware) {
+    private void otaThreadAmbient(byte[] firmware) {
         try {
             int chunk = Math.max(20, Math.min(400, negotiatedMtu - 3));
             mainHandler.post(() -> {
                 listener.onProgress(0);
-                listener.onLog("开始 BLE OTA：固件 " + firmware.length + " 字节，MTU="
+                listener.onLog("开始 BLE OTA（CarDash-Ambient）：固件 " + firmware.length + " 字节，MTU="
                         + negotiatedMtu + "，每包 " + chunk + " 字节");
             });
             byte[] start = new byte[5];
@@ -324,13 +445,13 @@ public class BleOtaClient {
                 System.arraycopy(firmware, off, pkt, 3, len);
                 sendAndWait(0x02, pkt);
                 off += len;
+                seq++;
                 final int pct = (int) (off * 100L / firmware.length);
-                final int sentSeq = seq;
                 mainHandler.post(() -> listener.onProgress(pct));
                 if (seq % 50 == 0) {
-                    mainHandler.post(() -> listener.onLog("已发送 " + sentSeq + " 包 / " + pct + "%"));
+                    final int s = seq;
+                    mainHandler.post(() -> listener.onLog("已发送 " + s + " 包 / " + pct + "%"));
                 }
-                seq++;
             }
 
             mainHandler.post(() -> listener.onLog("数据发送完毕，等待设备校验固件..."));
@@ -338,10 +459,124 @@ public class BleOtaClient {
             mainHandler.post(() -> listener.onProgress(100));
             mainHandler.post(() -> listener.onDone(true, "蓝牙 OTA 成功，设备正在重启"));
         } catch (Exception e) {
-            try { sendAbort(); } catch (Exception ignored) {}
+            try { sendAmbientAbort(); } catch (Exception ignored) {}
             mainHandler.post(() -> listener.onDone(false, "蓝牙 OTA 失败：" + e.getMessage()));
         } finally {
             otaRunning = false;
+        }
+    }
+
+    private void otaThreadTfl(byte[] firmware) {
+        try {
+            int chunk = Math.max(16, Math.min(480, negotiatedMtu - 3 - 4));
+            CRC32 crc32 = new CRC32();
+            crc32.update(firmware);
+            long crcValue = crc32.getValue() & 0xFFFFFFFFL;
+            mainHandler.post(() -> {
+                listener.onProgress(0);
+                listener.onLog("开始 BLE OTA（" + protocolLabel(PROTO_TFL) + "）：固件 " + firmware.length
+                        + " 字节，CRC32 " + Long.toHexString(crcValue) + "，MTU=" + negotiatedMtu
+                        + "，每包 " + chunk + " 字节");
+            });
+
+            byte[] start = new byte[9];
+            start[0] = 0x01;
+            put32(start, 1, firmware.length);
+            put32(start, 5, crcValue);
+            sendTflCtrlWaitNotify(start, 0x81);
+
+            int off = 0;
+            int packets = 0;
+            while (off < firmware.length) {
+                int len = Math.min(chunk, firmware.length - off);
+                byte[] pkt = new byte[4 + len];
+                put32(pkt, 0, off);
+                System.arraycopy(firmware, off, pkt, 4, len);
+                writeTflDataWait(pkt);
+                off += len;
+                packets++;
+                final int pct = (int) (off * 100L / firmware.length);
+                mainHandler.post(() -> listener.onProgress(pct));
+                if (packets % 20 == 0) {
+                    final int p = packets;
+                    mainHandler.post(() -> listener.onLog("已发送 " + p + " 包 / " + pct + "%"));
+                }
+            }
+
+            mainHandler.post(() -> listener.onLog("数据发送完毕，等待设备校验固件..."));
+            sendTflCtrlWaitNotify(new byte[]{0x02}, 0x82);
+            mainHandler.post(() -> listener.onProgress(100));
+            mainHandler.post(() -> listener.onDone(true, "蓝牙 OTA 成功，设备正在重启"));
+        } catch (Exception e) {
+            try { sendTflAbort(); } catch (Exception ignored) {}
+            mainHandler.post(() -> listener.onDone(false, "蓝牙 OTA 失败：" + e.getMessage()));
+        } finally {
+            otaRunning = false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean writeCharRaw(BluetoothGattCharacteristic ch, byte[] payload) {
+        BluetoothGatt g = gatt;
+        if (g == null || ch == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return g.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                    == BluetoothStatusCodes.SUCCESS;
+        } else {
+            ch.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+            ch.setValue(payload);
+            return g.writeCharacteristic(ch);
+        }
+    }
+
+    private void sendTflCtrlWaitNotify(byte[] payload, int expectedNotify) throws IOException {
+        BluetoothGatt g = gatt;
+        BluetoothGattCharacteristic ch = tflCtrlChar;
+        if (g == null || ch == null || !connected) throw new IOException("蓝牙未连接");
+        writeLatch = new CountDownLatch(1);
+        ackLatch = new CountDownLatch(1);
+        ackCmd = -1;
+        ackStatus = -1;
+        lastWriteStatus = BluetoothGatt.GATT_FAILURE;
+        try {
+            if (!writeCharRaw(ch, payload)) throw new IOException("控制命令发送失败");
+            if (!writeLatch.await(5, TimeUnit.SECONDS)) throw new IOException("等待控制写入回调超时");
+            if (lastWriteStatus != BluetoothGatt.GATT_SUCCESS) {
+                throw new IOException("控制命令写入失败（状态 " + lastWriteStatus + "）");
+            }
+            if (!ackLatch.await(15, TimeUnit.SECONDS)) {
+                throw new IOException("等待设备确认超时（期望 0x" + Integer.toHexString(expectedNotify) + "）");
+            }
+            if (ackCmd != expectedNotify || ackStatus != 0) {
+                throw new IOException("设备返回失败：应答=0x" + Integer.toHexString(ackCmd)
+                        + " status=" + ackStatus);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("OTA 线程被中断");
+        } catch (SecurityException e) {
+            throw new IOException("没有蓝牙写入权限");
+        }
+    }
+
+    private void writeTflDataWait(byte[] payload) throws IOException {
+        BluetoothGatt g = gatt;
+        BluetoothGattCharacteristic ch = tflDataChar;
+        if (g == null || ch == null || !connected) throw new IOException("蓝牙未连接");
+        writeLatch = new CountDownLatch(1);
+        lastWriteStatus = BluetoothGatt.GATT_FAILURE;
+        try {
+            if (!writeCharRaw(ch, payload)) throw new IOException("蓝牙发送固件数据失败");
+            if (!writeLatch.await(5, TimeUnit.SECONDS)) throw new IOException("等待数据写入回调超时");
+            if (!connected) throw new IOException("蓝牙连接已断开");
+            if (lastWriteStatus != BluetoothGatt.GATT_SUCCESS) {
+                throw new IOException("固件数据写入失败（状态 " + lastWriteStatus + "）");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("OTA 线程被中断");
+        } catch (SecurityException e) {
+            throw new IOException("没有蓝牙写入权限");
         }
     }
 
@@ -354,18 +589,13 @@ public class BleOtaClient {
         ackLatch = new CountDownLatch(1);
         ackCmd = -1;
         ackStatus = -1;
+        lastWriteStatus = BluetoothGatt.GATT_FAILURE;
         try {
-            boolean ok;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ok = g.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-                        == BluetoothStatusCodes.SUCCESS;
-            } else {
-                ch.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-                ch.setValue(payload);
-                ok = g.writeCharacteristic(ch);
-            }
-            if (!ok) throw new IOException("GATT 写请求发送失败");
+            if (!writeCharRaw(ch, payload)) throw new IOException("GATT 写请求发送失败");
             if (!writeLatch.await(5, TimeUnit.SECONDS)) throw new IOException("等待写入回调超时");
+            if (lastWriteStatus != BluetoothGatt.GATT_SUCCESS) {
+                throw new IOException("蓝牙写入失败（状态 " + lastWriteStatus + "）");
+            }
             if (!ackLatch.await(15, TimeUnit.SECONDS)) throw new IOException("等待设备确认超时，cmd=" + cmd);
             if (ackCmd != cmd || ackStatus != 0) {
                 throw new IOException("设备返回失败：cmd=" + ackCmd + " status=" + ackStatus);
@@ -378,20 +608,19 @@ public class BleOtaClient {
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private void sendAbort() {
+    private void sendAmbientAbort() {
         try {
-            BluetoothGatt g = gatt;
             BluetoothGattCharacteristic ch = writeChar;
-            if (g == null || ch == null) return;
-            byte[] pkt = new byte[]{0x04};
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeCharacteristic(ch, pkt, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-            } else {
-                ch.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-                ch.setValue(pkt);
-                g.writeCharacteristic(ch);
-            }
+            if (gatt == null || ch == null) return;
+            writeCharRaw(ch, new byte[]{0x04});
+        } catch (Exception ignored) {}
+    }
+
+    private void sendTflAbort() {
+        try {
+            BluetoothGattCharacteristic ch = tflCtrlChar;
+            if (gatt == null || ch == null) return;
+            writeCharRaw(ch, new byte[]{0x03});
         } catch (Exception ignored) {}
     }
 
@@ -424,10 +653,15 @@ public class BleOtaClient {
         }
     }
 
-    private static void put32(byte[] b, int off, int v) {
+    private static void put32(byte[] b, int off, long v) {
         b[off] = (byte) (v & 0xFF);
         b[off + 1] = (byte) ((v >> 8) & 0xFF);
         b[off + 2] = (byte) ((v >> 16) & 0xFF);
         b[off + 3] = (byte) ((v >> 24) & 0xFF);
+    }
+
+    private static long getLe32(byte[] b, int off) {
+        return (b[off] & 0xFFL) | ((b[off + 1] & 0xFFL) << 8)
+                | ((b[off + 2] & 0xFFL) << 16) | ((b[off + 3] & 0xFFL) << 24);
     }
 }
