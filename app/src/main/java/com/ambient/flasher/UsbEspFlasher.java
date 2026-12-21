@@ -133,6 +133,42 @@ public class UsbEspFlasher {
         mainHandler.post(() -> cb.onDone(ok, msg));
     }
 
+    private void doUsbJtagReset(UsbSerialPort port) throws Exception {
+        // 与 esptool USBJTAGSerialReset 一致：ESP32-C3 原生 USB Serial/JTAG 由外设解释 RTS/DTR
+        port.setRTS(false);
+        port.setDTR(false);
+        Thread.sleep(100);
+        port.setDTR(true);
+        port.setRTS(false);
+        Thread.sleep(100);
+        port.setRTS(true);
+        port.setDTR(false);
+        port.setRTS(true);
+        Thread.sleep(100);
+        port.setDTR(false);
+        port.setRTS(false);
+    }
+
+    private void doClassicReset(UsbSerialPort port) throws Exception {
+        port.setDTR(false);
+        port.setRTS(true);
+        Thread.sleep(100);
+        port.setDTR(true);
+        port.setRTS(false);
+        Thread.sleep(100);
+        port.setDTR(false);
+    }
+
+    private void drainInput(UsbSerialPort port) {
+        try {
+            byte[] dump = new byte[256];
+            for (int i = 0; i < 8; i++) {
+                int n = port.read(dump, 20);
+                if (n <= 0) break;
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void flashThread(UsbSerialDriver driver, byte[] data, int address, Callback cb) {
         UsbSerialPort port = null;
         try {
@@ -146,25 +182,8 @@ public class UsbEspFlasher {
             if (connection == null) throw new IOException("无法打开 USB 设备");
             port.open(connection);
             port.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE);
-            try {
-                port.setDTR(false);
-                port.setRTS(true);
-                Thread.sleep(120);
-                port.setDTR(true);
-                port.setRTS(false);
-                Thread.sleep(100);
-                port.setDTR(false);
-                port.setRTS(false);
-                Thread.sleep(120);
-            } catch (Exception ignored) {}
-
-            try {
-                byte[] dump = new byte[256];
-                for (int i = 0; i < 8; i++) {
-                    int n = port.read(dump, 20);
-                    if (n <= 0) break;
-                }
-            } catch (Exception ignored) {}
+            boolean usbJtag = device.getVendorId() == 0x303A && device.getProductId() == 0x1001;
+            postLog(cb, usbJtag ? "检测到 ESP32 原生 USB Serial/JTAG，使用 USB 专用复位时序" : "使用 USB 转串口经典复位时序");
 
             postLog(cb, "正在握手 SYNC... 若一直无响应：请按住 BOOT 后按一下 RST/重新上电");
             boolean synced = false;
@@ -174,12 +193,15 @@ public class UsbEspFlasher {
             syncPayload[2] = 0x12;
             syncPayload[3] = 0x20;
             for (int i = 4; i < 36; i++) syncPayload[i] = 0x55;
-            for (int attempt = 0; attempt < 12 && !synced; attempt++) {
+            for (int attempt = 0; attempt < 10 && !synced; attempt++) {
                 try {
-                    byte[] resp = command(port, 0x08, syncPayload, 0, 500);
+                    if (usbJtag) doUsbJtagReset(port); else doClassicReset(port);
+                    Thread.sleep(usbJtag ? 300 : 120);
+                    drainInput(port);
+                    byte[] resp = command(port, 0x08, syncPayload, 0, 600);
                     if (resp == null || resp.length == 0 || resp[0] == 0) synced = true;
-                } catch (IOException e) {
-                    postLog(cb, "SYNC 重试 " + (attempt + 1) + "/12");
+                } catch (Exception e) {
+                    postLog(cb, "SYNC 重试 " + (attempt + 1) + "/10: " + e.getClass().getSimpleName());
                     try { Thread.sleep(150); } catch (InterruptedException ignored) {}
                 }
             }
