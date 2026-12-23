@@ -54,6 +54,8 @@ public class MainActivity extends Activity {
 
     private TextView tvFile;
     private Button btnPickFile;
+    private final List<Button> builtinFirmwareButtons = new ArrayList<>();
+    private boolean builtinLoading = false;
     private Button btnTabOtg;
     private Button btnTabBle;
     private LinearLayout fileCard;
@@ -222,8 +224,56 @@ public class MainActivity extends Activity {
         btnTabSerial.setOnClickListener(v -> switchTab(2));
         tabs.addView(btnTabSerial);
 
-        // 文件选择
+        // 文件选择 + 内置转蓝牙固件
         fileCard = makeCard();
+
+        TextView builtinTitle = new TextView(this);
+        builtinTitle.setText("内置转蓝牙固件（OTG 整包）");
+        builtinTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        builtinTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        builtinTitle.setTextColor(COL_DARK);
+        builtinTitle.setPadding(dp(2), 0, dp(2), dp(2));
+        fileCard.addView(builtinTitle);
+
+        TextView builtinTip = new TextView(this);
+        builtinTip.setText("只内置 3 个把设备刷成蓝牙版的 OTG 整包（地址 0x0）：红绿灯、高德均为语音+蜂鸣器保留版；不含蓝牙 OTA 包。点按钮载入后，再点下方“开始 OTG USB 烧录”。");
+        builtinTip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        builtinTip.setTextColor(COL_GRAY);
+        builtinTip.setLineSpacing(dp(2), 1f);
+        builtinTip.setPadding(dp(2), 0, dp(2), dp(6));
+        fileCard.addView(builtinTip);
+
+        Button btnBuiltinTfl = makeBuiltInButton(
+                "红绿灯 TflLamp · 转蓝牙整包",
+                v -> selectBuiltInFirmware("tfl_otg.bin", "红绿灯 TflLamp 转蓝牙整包"));
+        fileCard.addView(btnBuiltinTfl);
+
+        Button btnBuiltinAmbient = makeBuiltInButton(
+                "99 灯氛围灯 · 转蓝牙整包",
+                v -> selectBuiltInFirmware("ambient99_otg.bin", "99 灯氛围灯转蓝牙整包"));
+        fileCard.addView(btnBuiltinAmbient);
+
+        Button btnBuiltinAmap = makeBuiltInButton(
+                "高德转发 · 转蓝牙整包",
+                v -> selectBuiltInFirmware("amap_otg.bin", "高德转发转蓝牙整包"));
+        fileCard.addView(btnBuiltinAmap);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.rgb(220, 228, 236));
+        LinearLayout.LayoutParams dividerLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1));
+        dividerLp.setMargins(0, dp(10), 0, dp(8));
+        divider.setLayoutParams(dividerLp);
+        fileCard.addView(divider);
+
+        TextView externalLabel = new TextView(this);
+        externalLabel.setText("或选择外部固件文件（可选）");
+        externalLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        externalLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        externalLabel.setTextColor(COL_DARK);
+        externalLabel.setPadding(dp(2), 0, dp(2), dp(2));
+        fileCard.addView(externalLabel);
+
         tvFile = new TextView(this);
         tvFile.setText("未选择固件文件");
         tvFile.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -579,6 +629,24 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    private Button makeBuiltInButton(String text, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        b.setTextColor(Color.rgb(0, 92, 158));
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackgroundColor(Color.rgb(226, 241, 252));
+        b.setPadding(dp(6), 0, dp(6), 0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(50));
+        lp.setMargins(0, dp(4), 0, dp(2));
+        b.setLayoutParams(lp);
+        b.setOnClickListener(listener);
+        builtinFirmwareButtons.add(b);
+        return b;
+    }
+
     private Button makePresetButton(String text, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setText(text);
@@ -733,29 +801,7 @@ public class MainActivity extends Activity {
             }
             byte[] bytes = out.toByteArray();
             if (bytes.length == 0) throw new Exception("文件为空");
-            selectedData = bytes;
-            selectedName = name;
-            final int fwType = detectFirmwareType(bytes);
-            detectedFwType = fwType;
-            final String typeText;
-            if (fwType == FW_OTG) typeText = "OTG 合并固件（USB 烧录，地址 0x0）";
-            else if (fwType == FW_BLE) typeText = "蓝牙 OTA 固件（app-only）";
-            else typeText = "未知固件（可能是普通 app 固件，无法自动判断）";
-            final String msg = "已选择：" + name + "  （" + bytes.length + " 字节）\n自动识别：" + typeText;
-            runOnUiThread(() -> {
-                tvFile.setText(msg);
-                if (fwType == FW_OTG) {
-                    switchTab(true);
-                    etAddress.setText("0x0");
-                    Toast.makeText(MainActivity.this, "识别为 OTG 固件，已自动切换到 OTG 烧录", Toast.LENGTH_SHORT).show();
-                } else if (fwType == FW_BLE) {
-                    switchTab(false);
-                    Toast.makeText(MainActivity.this, "识别为蓝牙固件，已自动切换到蓝牙 OTA", Toast.LENGTH_SHORT).show();
-                } else {
-                    Toast.makeText(MainActivity.this, "无法自动识别固件类型，请手动选择烧录方式", Toast.LENGTH_LONG).show();
-                }
-                updateButtons();
-            });
+            handleLoadedFirmware(name, bytes, false);
         } catch (Exception e) {
             final String err = e.getMessage();
             detectedFwType = FW_UNKNOWN;
@@ -764,6 +810,80 @@ public class MainActivity extends Activity {
                 updateButtons();
             });
         }
+    }
+
+    private void selectBuiltInFirmware(final String assetName, final String displayName) {
+        if (otgBusy || bleBusy || bleScanning || builtinLoading) return;
+        builtinLoading = true;
+        tvFile.setText("正在载入内置固件：" + displayName + " ...");
+        updateButtons();
+        new Thread(() -> {
+            try (InputStream in = getAssets().open("firmware/" + assetName);
+                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                int total = 0;
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > 4 * 1024 * 1024) throw new Exception("内置文件超过 4MB");
+                    out.write(buf, 0, n);
+                }
+                byte[] bytes = out.toByteArray();
+                if (bytes.length == 0) throw new Exception("内置文件为空");
+                handleLoadedFirmware(displayName + "（内置）", bytes, true);
+            } catch (Exception e) {
+                final String err = e.getMessage() == null ? "未知错误" : e.getMessage();
+                runOnUiThread(() -> {
+                    builtinLoading = false;
+                    tvFile.setText("内置固件载入失败：" + err + "\n请检查 assets/firmware/" + assetName);
+                    Toast.makeText(MainActivity.this, "内置固件载入失败：" + err, Toast.LENGTH_LONG).show();
+                    updateButtons();
+                });
+            }
+        }, "load-builtin-firmware").start();
+    }
+
+    private void handleLoadedFirmware(final String name, final byte[] bytes, final boolean builtIn) {
+        final int fwType = detectFirmwareType(bytes);
+        if (builtIn && fwType != FW_OTG) {
+            selectedData = null;
+            selectedName = "";
+            detectedFwType = FW_UNKNOWN;
+            final String err = "内置固件校验失败：" + name + " 不是有效的 OTG 整包，请检查 assets/firmware/ 是否放错文件";
+            runOnUiThread(() -> {
+                builtinLoading = false;
+                tvFile.setText(err);
+                Toast.makeText(MainActivity.this, err, Toast.LENGTH_LONG).show();
+                updateButtons();
+            });
+            return;
+        }
+        selectedData = bytes;
+        selectedName = name;
+        detectedFwType = fwType;
+        final String typeText;
+        if (fwType == FW_OTG) typeText = builtIn ? "OTG 转蓝牙整包（USB 烧录，地址 0x0）" : "OTG 合并固件（USB 烧录，地址 0x0）";
+        else if (fwType == FW_BLE) typeText = "蓝牙 OTA 固件（app-only）";
+        else typeText = "未知固件（可能是普通 app 固件，无法自动判断）";
+        final String msg = "已选择：" + name + "  （" + bytes.length + " 字节）\n"
+                + (builtIn ? "来源：App 内置\n" : "") + "自动识别：" + typeText;
+        runOnUiThread(() -> {
+            builtinLoading = false;
+            tvFile.setText(msg);
+            if (fwType == FW_OTG) {
+                switchTab(0);
+                etAddress.setText("0x0");
+                Toast.makeText(MainActivity.this,
+                        builtIn ? "已载入内置固件，切到 OTG 烧录（地址 0x0）" : "识别为 OTG 固件，已自动切换到 OTG 烧录",
+                        Toast.LENGTH_SHORT).show();
+            } else if (fwType == FW_BLE) {
+                switchTab(1);
+                Toast.makeText(MainActivity.this, "识别为蓝牙固件，已自动切换到蓝牙 OTA", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(MainActivity.this, "无法自动识别固件类型，请手动选择烧录方式", Toast.LENGTH_LONG).show();
+            }
+            updateButtons();
+        });
     }
 
     private boolean isValidPartitionTableAt0x8000(byte[] d) {
@@ -795,11 +915,13 @@ public class MainActivity extends Activity {
 
     private void updateButtons() {
         boolean hasFile = selectedData != null;
-        if (btnOtgFlash != null) btnOtgFlash.setEnabled(hasFile && !otgBusy);
-        if (btnBleScan != null) btnBleScan.setEnabled(!bleBusy && !bleScanning);
-        if (btnBleConnect != null) btnBleConnect.setEnabled(!bleBusy && !bleScanning && !bleDeviceAddresses.isEmpty());
-        if (btnBleOta != null) btnBleOta.setEnabled(hasFile && bleReady && !bleBusy);
-        if (btnPickFile != null) btnPickFile.setEnabled(!otgBusy && !bleBusy && !bleScanning);
+        boolean idle = !otgBusy && !bleBusy && !bleScanning && !builtinLoading;
+        if (btnOtgFlash != null) btnOtgFlash.setEnabled(hasFile && !otgBusy && !builtinLoading);
+        if (btnBleScan != null) btnBleScan.setEnabled(!bleBusy && !bleScanning && !builtinLoading);
+        if (btnBleConnect != null) btnBleConnect.setEnabled(!bleBusy && !bleScanning && !builtinLoading && !bleDeviceAddresses.isEmpty());
+        if (btnBleOta != null) btnBleOta.setEnabled(hasFile && bleReady && !bleBusy && !builtinLoading);
+        if (btnPickFile != null) btnPickFile.setEnabled(idle);
+        for (Button b : builtinFirmwareButtons) if (b != null) b.setEnabled(idle);
         if (btnSerScan != null) btnSerScan.setEnabled(!serScanning);
         if (btnSerConnect != null) btnSerConnect.setEnabled(!serScanning && !serDeviceAddresses.isEmpty());
         if (btnSerSend != null) btnSerSend.setEnabled(serReady);

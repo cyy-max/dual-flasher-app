@@ -20,6 +20,10 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 
+/**
+ * 纯 Java 的 ESP32-C3 ROM Bootloader 串口烧录实现（USB OTG / 串口转接器）。
+ * 采用 SLIP + esptool 串口协议：SYNC -> SPI_ATTACH -> FLASH_BEGIN -> FLASH_DATA -> FLASH_END。
+ */
 public class UsbEspFlasher {
     public interface Callback {
         void onLog(String message);
@@ -35,9 +39,9 @@ public class UsbEspFlasher {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private UsbSerialDriver pendingDriver;
-    private volatile byte[] pendingData;
-    private volatile int pendingAddress;
-    private volatile Callback pendingCallback;
+    private byte[] pendingData;
+    private int pendingAddress;
+    private Callback pendingCallback;
     private boolean receiverRegistered = false;
 
     private final BroadcastReceiver permissionReceiver = new BroadcastReceiver() {
@@ -243,12 +247,12 @@ public class UsbEspFlasher {
             command(port, 0x0D, attach, 0, 3000);
             try {
                 byte[] flashParams = new byte[24];
-                put32(flashParams, 0, 0);
-                put32(flashParams, 4, 4 * 1024 * 1024);
-                put32(flashParams, 8, 64 * 1024);
-                put32(flashParams, 12, 4 * 1024);
-                put32(flashParams, 16, 256);
-                put32(flashParams, 20, 0xFFFF);
+                put32(flashParams, 0, 0);             // flash ID
+                put32(flashParams, 4, 4 * 1024 * 1024); // 4MB
+                put32(flashParams, 8, 64 * 1024);     // block size
+                put32(flashParams, 12, 4 * 1024);     // sector size
+                put32(flashParams, 16, 256);          // page size
+                put32(flashParams, 20, 0xFFFF);       // status mask
                 command(port, 0x0B, flashParams, 0, 3000);
             } catch (IOException e) {
                 postLog(cb, "SPI 参数设置被忽略：" + e.getMessage());
@@ -265,7 +269,7 @@ public class UsbEspFlasher {
             put32(begin, 4, numBlocks);
             put32(begin, 8, blockSize);
             put32(begin, 12, address);
-            put32(begin, 16, 0);
+            put32(begin, 16, 0); // encrypted_write = false
             command(port, 0x02, begin, 0, 120000);
 
             postLog(cb, "开始写入，共 " + numBlocks + " 块...");
@@ -286,9 +290,6 @@ public class UsbEspFlasher {
                 command(port, 0x03, payload, checksum, 12000);
                 int pct = (int) ((seq + 1L) * 100L / numBlocks);
                 postProgress(cb, pct);
-                if (seq % 32 == 0 || seq == numBlocks - 1) {
-                    postLog(cb, "写入进度 " + pct + "%（块 " + (seq + 1) + "/" + numBlocks + "）");
-                }
             }
 
             postLog(cb, "写入完成，发送重启命令...");
@@ -296,6 +297,7 @@ public class UsbEspFlasher {
                 byte[] end = new byte[4];
                 command(port, 0x04, end, 0, 2500);
             } catch (IOException e) {
+                // 设备重启时可能来不及回包，数据已写完时视为成功
                 postLog(cb, "设备已重启（未收到结束回包）");
             }
             postProgress(cb, 100);
@@ -315,6 +317,10 @@ public class UsbEspFlasher {
         if (n == null || n.isEmpty()) n = d.getDeviceName();
         return n + " (" + String.format("%04X:%04X", d.getVendorId(), d.getProductId()) + ")";
     }
+
+    // -------------------------------------------------------------------------
+    // esptool SLIP 协议
+    // -------------------------------------------------------------------------
 
     private byte[] rxBuf = new byte[256];
     private int rxPos = 0;
@@ -399,7 +405,8 @@ public class UsbEspFlasher {
             if (resp.length < 8 + rsize) continue;
             byte[] payload = Arrays.copyOfRange(resp, 8, 8 + rsize);
             if (payload.length >= 2 && payload[0] != 0) {
-                throw new IOException("命令 0x" + Integer.toHexString(cmd) + " 失败：status=" + (payload[0] & 0xFF) + " error=" + (payload[1] & 0xFF));
+                throw new IOException("命令 0x" + Integer.toHexString(cmd) + " 失败：status="
+                        + (payload[0] & 0xFF) + " error=" + (payload[1] & 0xFF));
             }
             if (payload.length == 1 && payload[0] != 0) {
                 throw new IOException("命令 0x" + Integer.toHexString(cmd) + " 返回错误 status=" + (payload[0] & 0xFF));
