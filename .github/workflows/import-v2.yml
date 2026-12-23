@@ -1,6 +1,7 @@
 name: Import local v2.0 source
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - '.github/workflows/import-v2.yml'
