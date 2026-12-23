@@ -2,8 +2,6 @@ name: Import local v2.0 source
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '*/5 * * * *'
 
 permissions:
   contents: write
@@ -22,6 +20,8 @@ jobs:
           rm -rf /tmp/import-src
           mkdir -p /tmp/import-src
           unzip -q -o /tmp/src.zip -d /tmp/import-src
+          # 不覆盖 .github/workflows，避免 GITHUB_TOKEN 无 workflows 权限导致 push 失败
+          rm -rf /tmp/import-src/源码/.github
           cp -a /tmp/import-src/源码/. ./
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
