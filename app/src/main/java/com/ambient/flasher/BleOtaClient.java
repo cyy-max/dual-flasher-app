@@ -309,7 +309,9 @@ public class BleOtaClient {
                 connected = true;
                 mainHandler.post(() -> listener.onState("蓝牙已连接，正在协商 MTU 和查找 OTA 服务..."));
                 try {
-                    g.requestMtu(512);
+                    // OTA 提速：高连接优先级（Android 用更短连接间隔）+ 最大 MTU
+                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                    g.requestMtu(517);
                     g.discoverServices();
                 } catch (SecurityException ignored) {}
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
@@ -543,7 +545,9 @@ public class BleOtaClient {
 
     private void otaThreadTfl(byte[] firmware) {
         try {
-            int chunk = Math.max(16, Math.min(480, negotiatedMtu - 3 - 4));
+            // Android 单次 writeCharacteristic 的 value 上限是 512 字节（BluetoothGatt.MAX_ATTRIBUTE_LEN），
+            // TflLamp 数据包前还有 4 字节 offset，所以单包 payload 最多 508；取 500 留余量。
+            int chunk = Math.max(16, Math.min(500, negotiatedMtu - 3 - 4));
             CRC32 crc32 = new CRC32();
             crc32.update(firmware);
             long crcValue = crc32.getValue() & 0xFFFFFFFFL;
@@ -570,8 +574,10 @@ public class BleOtaClient {
                 writeTflDataWait(pkt);
                 off += len;
                 packets++;
-                final int pct = (int) (off * 100L / firmware.length);
-                mainHandler.post(() -> listener.onProgress(pct));
+                if ((packets & 7) == 0 || off >= firmware.length) {
+                    final int pct = (int) (off * 100L / firmware.length);
+                    mainHandler.post(() -> listener.onProgress(pct));
+                }
             }
 
             mainHandler.post(() -> listener.onLog("数据发送完毕，等待设备校验固件..."));
@@ -611,11 +617,12 @@ public class BleOtaClient {
         lastWriteStatus = BluetoothGatt.GATT_FAILURE;
         try {
             if (!writeCharRaw(ch, payload)) throw new IOException("控制命令发送失败");
-            if (!writeLatch.await(5, TimeUnit.SECONDS)) throw new IOException("等待控制写入回调超时");
-            if (lastWriteStatus != BluetoothGatt.GATT_SUCCESS) {
-                throw new IOException("控制命令写入失败（状态 " + lastWriteStatus + "）");
-            }
-            if (!ackLatch.await(15, TimeUnit.SECONDS)) {
+            // 以设备 notify 应答为准：固件处理 END 时会写最后一块 Flash 并准备重启，
+            // GATT write 回调可能被拖到 5 秒后才到，不能把“写入回调超时”直接判失败。
+            if (!ackLatch.await(20, TimeUnit.SECONDS)) {
+                if (expectedNotify == 0x82) {
+                    throw new IOException("等待设备校验应答超时；若进度已 100% 且圆屏已重启，则实际已升级成功");
+                }
                 throw new IOException("等待设备确认超时（期望 0x" + Integer.toHexString(expectedNotify) + "）");
             }
             if (ackCmd != expectedNotify || ackStatus != 0) {
@@ -630,6 +637,21 @@ public class BleOtaClient {
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private boolean writeTflDataRaw(BluetoothGattCharacteristic ch, byte[] payload) {
+        BluetoothGatt g = gatt;
+        if (g == null || ch == null) return false;
+        // OTA 数据走 Write Without Response：省掉每包 ATT 响应往返，速度约可翻倍
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return g.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                    == BluetoothStatusCodes.SUCCESS;
+        } else {
+            ch.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+            ch.setValue(payload);
+            return g.writeCharacteristic(ch);
+        }
+    }
+
     private void writeTflDataWait(byte[] payload) throws IOException {
         BluetoothGatt g = gatt;
         BluetoothGattCharacteristic ch = tflDataChar;
@@ -637,7 +659,7 @@ public class BleOtaClient {
         writeLatch = new CountDownLatch(1);
         lastWriteStatus = BluetoothGatt.GATT_FAILURE;
         try {
-            if (!writeCharRaw(ch, payload)) throw new IOException("蓝牙发送固件数据失败");
+            if (!writeTflDataRaw(ch, payload)) throw new IOException("蓝牙发送固件数据失败");
             if (!writeLatch.await(5, TimeUnit.SECONDS)) throw new IOException("等待数据写入回调超时");
             if (!connected) throw new IOException("蓝牙连接已断开");
             if (lastWriteStatus != BluetoothGatt.GATT_SUCCESS) {
