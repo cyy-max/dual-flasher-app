@@ -1,0 +1,22 @@
+name: sync-source
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  sync:
+    if: startsWith(github.event.head_commit.message, '[sync]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download exact MainActivity.java
+        run: curl -fL --retry 3 -o app/src/main/java/com/ambient/flasher/MainActivity.java "https://aka.doubaocdn.com/s/WPLiFiIDWR"
+      - name: Commit
+        run: |
+          git config user.name "cyy-max"
+          git config user.email "73413110+cyy-max@users.noreply.github.com"
+          if git diff --quiet; then echo "no change"; exit 0; fi
+          git add app/src/main/java/com/ambient/flasher/MainActivity.java
+          git commit -m "[sync] v2.4 MainActivity（去除内置固件与串口调试）"
+          git push
